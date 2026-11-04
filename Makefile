@@ -38,5 +38,7 @@ start:
 stop:
 	systemctl --user stop $(SERVICE)
 
+# stopped first so the install never replaces a running program, started again if it fails
 restart:
-	systemctl --user restart $(SERVICE)
+	if systemctl --user is-active --quiet $(SERVICE); then systemctl --user stop $(SERVICE); fi
+	deploy/install.sh || { systemctl --user start $(SERVICE); exit 1; }
