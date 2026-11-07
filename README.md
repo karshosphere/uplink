@@ -76,7 +76,9 @@ addressing a container by ID does not get round them.
 | POST   | `/projects/{name}/down` | `d down` in the project folder                      |
 | POST   | `/projects/{name}/restart` | `d restart`, then Claude remote control with `d cr` |
 | POST   | `/projects/{name}/ensure-running` | `d up` only if nothing is running, then `d cr` unless it already runs |
-| POST   | `/projects/fork`      | fork a repository into a new project (not built yet)  |
+| POST   | `/projects`           | create a project with `d init`, as a job; answers `202` |
+| GET    | `/jobs/{id}`          | a creation job's state, step and output              |
+| GET    | `/characters`         | each project and the character it plays              |
 
 Projects are set up by devenv, from [agent-base](https://github.com/karshosphere/agent-base).
 A project name must match `^[A-Za-z0-9][A-Za-z0-9._-]*$` and be a real folder
@@ -96,10 +98,49 @@ starting a new session if it will not stop; `ensure-running` leaves a running on
 Both need `systemctl` and `systemd-run` on the host, and answer
 `503 systemd_unavailable` without touching the project when either is missing.
 
-`/projects/fork` takes `{"name": "<folder>", "url": "https://github.com/<owner>/<repo>"}`.
-The name follows the rules above and must not exist yet; the URL must be a plain
-HTTPS GitHub repository URL. A valid request currently gets
-`501 not_implemented`; the forking itself comes later.
+### Creating projects
+
+`POST /projects` takes `{"name": "<folder>", "fork": "<owner>/<repo>", "character": "<name>"}`,
+or `repo` in place of `fork` for a repository that is not a fork, or `upstream`
+for any other GitHub repository, which Uplink forks first. It answers
+`202` with a job, and `GET /jobs/{id}` follows it through its steps: `fork`, only
+for `upstream`, forks the repository with the host's `gh` login, `init`
+runs `d init` to clone the repository as `main/` and render the project from
+agent-base, `soul` puts the soul in place, and `commit` commits it. The job is
+`queued`, `running`, `done` or `failed`, and a failed job names the step it
+stopped at and leaves what it made in place. The new container is left stopped.
+
+A fork is named `fork_prefix` followed by the repository's name, under whichever
+account `gh` is logged in as: with the default prefix, `someone/thing` becomes
+`<login>/agent-thing`. The job fails rather than reuse a fork: when a repository by
+that name already exists, since another project may be working in it, and when the
+account already has a fork of that repository under another name, which GitHub
+would return instead. If GitHub has not made the fork's commits available after
+about three minutes, the job says so in its output and tries to clone it anyway.
+The job's `repo` names the repository that was cloned.
+
+Before a job is queued, the request is refused when:
+
+- the `fork` or `repo` owner is not in `allowed_repo_owners` (`403 owner_not_allowed`),
+- the `upstream` owner is not in `allowed_upstream_owners`, which is `["*"]`, any
+  owner, by default, and `[]` to turn `upstream` off (`403 owner_not_allowed`),
+- `upstream` is given and `gh_command` cannot be found (`503 gh_unavailable`),
+- the name already exists in `projects_dir` or `envs_dir` (`409 already_exists`),
+- another project already plays that character, as recorded in its `.env` by
+  devenv (`409 character_taken`), or
+- there is no soul at `soul_dir/<name>_soul.md`, or it is a symlink, not a
+  regular file, over 64 KiB or not UTF-8 (`404 soul_not_found`, `400 invalid_soul`).
+
+The soul is read once, when the request arrives, and never through a symlink: the
+soul folder belongs to an agent, which could otherwise point it at a secret.
+Uplink builds every argument to `d init` itself, and passes it only its own
+`projects_dir` and `envs_dir`, so a request cannot choose the template, the mounts
+or the capabilities of the new container; devenv renders the compose file from
+agent-base into `envs_dir`, as for any project. Creations run one at a time, and
+jobs are kept in memory, so a restart of Uplink forgets them.
+
+`GET /characters` lists each project with the character devenv recorded for it,
+or `null` when it has none.
 
 Judy lives in `~/Blackwall/Judy/` like any other project. devenv keeps every
 compose file in `envs_dir`, which no container mounts, so nothing that can reach
@@ -151,6 +192,9 @@ is optional; unknown keys stop the service from starting.
 ```toml
 projects_dir = "~/Blackwall"
 envs_dir     = "~/.local/blackice/devenv"
+soul_dir     = "~/Blackwall/Judy/flush"
+allowed_repo_owners = ["karshPrime"]
+allowed_upstream_owners = ["*"]
 socket_path  = "~/.local/state/uplink/uplink.sock"
 token_file   = "~/.config/uplink/token"
 audit_log    = "~/.local/state/uplink/audit.log"
@@ -159,12 +203,16 @@ protected_projects = ["Judy"]
 disk_mounts  = ["/", "/home"]
 command_timeout_seconds = 900
 d_command    = "d"
+gh_command   = "gh"
+fork_prefix  = "agent-"
 ```
 
 `d_command` is looked up on the service's `PATH`, which under systemd is short.
 If `d` lives somewhere like `~/bin`, give its full path. With agent-base, point
 it at devenv, as in `d_command = "/home/<you>/.local/bin/devenv"`; `down` then
-stops the project's container without removing it.
+stops the project's container without removing it. `gh_command` is looked up the
+same way, and must be logged in for the service's user; forks go to that account.
+`fork_prefix` may hold only letters, digits, `.`, `_` and `-`, and can be empty.
 
 ## Audit log
 
