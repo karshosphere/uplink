@@ -16,6 +16,7 @@ class CreateProject(BaseModel):
     name: str
     fork: str | None = None
     repo: str | None = None
+    upstream: str | None = None
     character: str
 
 
@@ -26,9 +27,12 @@ def create_project(request: Request, body: CreateProject):
         action="create",
         project=body.name,
         repo=body.fork or body.repo,
+        upstream=body.upstream,
         character=body.character,
     )
-    job = creation(request).submit(body.name, body.fork, body.repo, body.character)
+    job = creation(request).submit(
+        body.name, body.fork, body.repo, body.upstream, body.character
+    )
     audit.note(request, job=job.id)
     return JSONResponse(
         job.as_dict(), status_code=202, headers={"Location": f"/jobs/{job.id}"}

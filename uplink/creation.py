@@ -6,6 +6,7 @@ import shutil
 import stat
 import subprocess
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import Executor, ThreadPoolExecutor
@@ -23,6 +24,11 @@ CHARACTER = re.compile(r"[A-Za-z][A-Za-z .'-]{0,39}")
 SOUL_LIMIT = 64 * 1024
 OUTPUT_LIMIT = 64 * 1024
 JOBS_KEPT = 100
+GH_TIMEOUT_SECONDS = 60
+# GitHub makes a fork's git objects available a little after the fork itself
+FORK_WAIT_ATTEMPTS = 12
+FORK_WAIT_SECONDS = 5
+FORK_CHECK_TIMEOUT_SECONDS = 10
 
 
 def _now() -> str:
@@ -37,6 +43,7 @@ def character_slug(character: str) -> str:
 class Job:
     id: str
     project: str
+    repo: str | None = None
     state: str = "queued"
     step: str | None = None
     output: str = ""
@@ -50,7 +57,8 @@ class Job:
 @dataclass(frozen=True)
 class Request:
     name: str
-    repo: str
+    repo: str | None
+    upstream: str | None
     character: str
     soul: str
 
@@ -84,21 +92,37 @@ class Creation:
                 )
         return found
 
-    def _check_repo(self, fork: str | None, repo: str | None) -> str:
-        if (fork is None) == (repo is None):
-            raise UplinkError(400, "invalid_repo", "give exactly one of fork or repo")
-        chosen = fork or repo
+    def _allowed_owner(self, owner: str) -> bool:
+        return owner.lower() in {o.lower() for o in self.config.allowed_repo_owners}
+
+    def _check_repo(
+        self, fork: str | None, repo: str | None, upstream: str | None
+    ) -> tuple[str | None, str | None]:
+        given = [r for r in (fork, repo, upstream) if r is not None]
+        if len(given) != 1:
+            raise UplinkError(
+                400, "invalid_repo", "give exactly one of fork, repo or upstream"
+            )
+        chosen = given[0]
         owner, _, name = chosen.partition("/")
         if not REPO.fullmatch(chosen) or name in {".", ".."}:
             raise UplinkError(
                 400, "invalid_repo", f"not an owner/repo name: {chosen!r}"
             )
-        allowed = {o.lower() for o in self.config.allowed_repo_owners}
-        if owner.lower() not in allowed:
+        if upstream is not None:
+            allowed = {o.lower() for o in self.config.allowed_upstream_owners}
+            if "*" not in allowed and owner.lower() not in allowed:
+                raise UplinkError(
+                    403,
+                    "owner_not_allowed",
+                    f"forking {owner}'s repositories is not allowed",
+                )
+            return None, upstream
+        if not self._allowed_owner(owner):
             raise UplinkError(
                 403, "owner_not_allowed", f"repositories of {owner} are not allowed"
             )
-        return chosen
+        return chosen, None
 
     def _check_unused(self, name: str, character: str) -> None:
         target = self.config.projects_dir / name
@@ -146,29 +170,31 @@ class Creation:
             raise UplinkError(400, "invalid_soul", f"{path} is not UTF-8") from None
 
     def submit(
-        self, name: str, fork: str | None, repo: str | None, character: str
+        self,
+        name: str,
+        fork: str | None,
+        repo: str | None,
+        upstream: str | None,
+        character: str,
     ) -> Job:
         if not valid_project_name(name):
             raise UplinkError(400, "invalid_name", f"not a project name: {name!r}")
-        chosen = self._check_repo(fork, repo)
+        repo, upstream = self._check_repo(fork, repo, upstream)
         if not CHARACTER.fullmatch(character):
             raise UplinkError(
                 400, "invalid_character", f"not a character name: {character!r}"
             )
-        d = shutil.which(self.config.d_command)
-        if d is None:
-            raise UplinkError(
-                503, "d_unavailable", f"{self.config.d_command} is not on the PATH"
-            )
+        d = _which(self.config.d_command, "d_unavailable")
+        gh = _which(self.config.gh_command, "gh_unavailable") if upstream else None
         soul = self._read_soul(name)
         with self._lock:
             self._check_unused(name, character)
-            job = Job(id=uuid.uuid4().hex, project=name)
+            job = Job(id=uuid.uuid4().hex, project=name, repo=repo)
             self._jobs[job.id] = job
             while len(self._jobs) > JOBS_KEPT:
                 self._jobs.popitem(last=False)
-            self._pending[job.id] = Request(name, chosen, character, soul)
-        self._executor.submit(self._run, job, d)
+            self._pending[job.id] = Request(name, repo, upstream, character, soul)
+        self._executor.submit(self._run, job, d, gh)
         return job
 
     def get(self, job_id: str) -> Job:
@@ -208,11 +234,102 @@ class Creation:
         self._log(job, done.stdout)
         return done.returncode == 0
 
-    def _run(self, job: Job, d: str) -> None:
+    def _gh(self, job: Job, command: list[str]) -> str | None:
+        try:
+            done = subprocess.run(
+                command,
+                env=self._env(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=GH_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            self._log(job, f"{' '.join(command[1:])} timed out\n")
+            return None
+        if done.returncode != 0:
+            self._log(job, done.stderr)
+            return None
+        return done.stdout.strip()
+
+    def _fork(self, job: Job, gh: str, upstream: str) -> str | None:
+        job.step = "fork"
+        login = self._gh(job, [gh, "api", "user", "--jq", ".login"])
+        if login is None:
+            return None
+        wanted = self.config.fork_prefix + upstream.partition("/")[2]
+        # another project may already be working in a fork by that name
+        if not self._absent(job, gh, f"{login}/{wanted}"):
+            return None
+        forked = self._gh(
+            job,
+            [
+                gh,
+                "api",
+                "--method",
+                "POST",
+                f"repos/{upstream}/forks",
+                "-f",
+                f"name={wanted}",
+                "--jq",
+                ".full_name",
+            ],
+        )
+        if forked is None:
+            return None
+        # GitHub hands back an earlier fork of the same upstream under its old name
+        if forked.lower() != f"{login}/{wanted}".lower():
+            self._log(job, f"wanted {login}/{wanted}, GitHub gave {forked!r}\n")
+            return None
+        job.repo = forked
+        self._log(job, f"forked {upstream} as {forked}\n")
+        self._wait_for_fork(job, gh, forked)
+        return forked
+
+    def _absent(self, job: Job, gh: str, repo: str) -> bool:
+        try:
+            done = subprocess.run(
+                [gh, "api", f"repos/{repo}", "--silent"],
+                env=self._env(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=GH_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            self._log(job, f"checking for {repo} timed out\n")
+            return False
+        if done.returncode == 0:
+            self._log(job, f"{repo} already exists; it is not reused\n")
+            return False
+        if "HTTP 404" not in done.stderr:
+            self._log(job, done.stderr)
+            return False
+        return True
+
+    def _wait_for_fork(self, job: Job, gh: str, forked: str) -> None:
+        check = [gh, "api", f"repos/{forked}/commits?per_page=1", "--silent"]
+        for _ in range(FORK_WAIT_ATTEMPTS):
+            try:
+                done = subprocess.run(
+                    check,
+                    env=self._env(),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=FORK_CHECK_TIMEOUT_SECONDS,
+                )
+                if done.returncode == 0:
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(FORK_WAIT_SECONDS)
+        self._log(job, f"{forked} still has no commits to clone; trying anyway\n")
+
+    def _run(self, job: Job, d: str, gh: str | None) -> None:
         request = self._pending[job.id]
         job.state = "running"
         try:
-            ok = self._create(job, d, request)
+            ok = self._create(job, d, gh, request)
         except Exception as e:
             self._log(job, f"\n{type(e).__name__}: {e}\n")
             ok = False
@@ -224,14 +341,19 @@ class Creation:
             job.step = None
         job.finished_at = _now()
 
-    def _create(self, job: Job, d: str, request: Request) -> bool:
+    def _create(self, job: Job, d: str, gh: str | None, request: Request) -> bool:
+        repo = request.repo
+        if request.upstream is not None:
+            repo = self._fork(job, gh, request.upstream)
+            if repo is None:
+                return False
         command = [
             d,
             "init",
             request.name,
             "--defaults",
             "--data",
-            f"fork_url={request.repo}",
+            f"fork_url={repo}",
             "--data",
             f"character={request.character}",
         ]
@@ -265,6 +387,13 @@ class Creation:
             ],
             project,
         )
+
+
+def _which(command: str, code: str) -> str:
+    found = shutil.which(command)
+    if found is None:
+        raise UplinkError(503, code, f"{command} is not on the PATH")
+    return found
 
 
 def _text(output: str | bytes | None) -> str:

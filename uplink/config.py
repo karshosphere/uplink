@@ -1,9 +1,11 @@
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 CONFIG_ENV = "UPLINK_CONFIG"
+FORK_PREFIX = re.compile(r"[A-Za-z0-9._-]*")
 
 
 def default_config_path() -> Path:
@@ -20,6 +22,7 @@ class Config:
     envs_dir: Path = field(default_factory=lambda: _home(".local/blackice/devenv"))
     soul_dir: Path = field(default_factory=lambda: _home("Blackwall/Judy/flush"))
     allowed_repo_owners: tuple[str, ...] = ("karshPrime",)
+    allowed_upstream_owners: tuple[str, ...] = ("*",)
     socket_path: Path = field(
         default_factory=lambda: _home(".local/state/uplink/uplink.sock")
     )
@@ -32,6 +35,8 @@ class Config:
     disk_mounts: tuple[str, ...] = ("/", "/home")
     command_timeout_seconds: int = 900
     d_command: str = "d"
+    gh_command: str = "gh"
+    fork_prefix: str = "agent-"
 
 
 class ConfigError(Exception):
@@ -46,7 +51,13 @@ _PATH_KEYS = {
     "token_file",
     "audit_log",
 }
-_LIST_KEYS = {"protected", "protected_projects", "disk_mounts", "allowed_repo_owners"}
+_LIST_KEYS = {
+    "protected",
+    "protected_projects",
+    "disk_mounts",
+    "allowed_repo_owners",
+    "allowed_upstream_owners",
+}
 
 
 def _coerce(key: str, value):
@@ -58,9 +69,13 @@ def _coerce(key: str, value):
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise ConfigError(f"{key} must be a list of strings")
         return tuple(value)
-    if key == "d_command":
+    if key in {"d_command", "gh_command"}:
         if not isinstance(value, str) or not value:
             raise ConfigError(f"{key} must be a non-empty string")
+        return value
+    if key == "fork_prefix":
+        if not isinstance(value, str) or not FORK_PREFIX.fullmatch(value):
+            raise ConfigError(f"{key} may only hold letters, digits, ., _ and -")
         return value
     if key == "command_timeout_seconds":
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:

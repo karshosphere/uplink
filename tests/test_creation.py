@@ -1,5 +1,6 @@
 import json
 import os
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -34,11 +35,50 @@ def init_fails():
 
 
 @pytest.fixture
-def runs(monkeypatch, config, init_fails):
+def github():
+    """What the fake gh answers: the login, the fork made, whether it was there before, and how often it is not ready."""
+    return {
+        "login": "someone-else",
+        "fork": "someone-else/agent-thing",
+        "existing": "HTTP 404",
+        "not_ready": 0,
+    }
+
+
+def gh(command, github):
+    if command[2:] == ["user", "--jq", ".login"]:
+        return SimpleNamespace(returncode=0, stdout=github["login"] + "\n", stderr="")
+    if command[2:4] == ["--method", "POST"]:
+        if github["fork"] is None:
+            return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 404\n")
+        return SimpleNamespace(returncode=0, stdout=github["fork"] + "\n", stderr="")
+    if not command[2].endswith("/commits?per_page=1"):
+        if github["existing"] is None:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(
+            returncode=1, stdout="", stderr=f"gh: {github['existing']}\n"
+        )
+    if github["not_ready"]:
+        github["not_ready"] -= 1
+        return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 409\n")
+    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    slept = []
+    monkeypatch.setattr(creation_module.time, "sleep", slept.append)
+    return slept
+
+
+@pytest.fixture
+def runs(monkeypatch, config, init_fails, github, sleeps):
     calls = []
 
     def run(command, cwd=None, env=None, **kwargs):
         calls.append({"command": command, "cwd": cwd, "env": env})
+        if command[1] == "api":
+            return gh(command, github)
         if command[1] == "init":
             if init_fails["init"]:
                 return SimpleNamespace(returncode=1, stdout="cloning failed\n")
@@ -127,6 +167,7 @@ def test_creates_from_a_repo_that_is_not_a_fork(client, auth, made, runs):
     [
         {"fork": None},
         {"repo": "karshPrime/other"},
+        {"upstream": "someone/thing"},
     ],
 )
 def test_needs_exactly_one_repository(client, auth, made, runs, fields):
@@ -153,6 +194,128 @@ def test_refuses_bad_repository_names(client, auth, made, runs, fork):
     assert response.status_code == 400
     assert response.json()["error"] == "invalid_repo"
     assert runs == []
+
+
+def test_forks_an_upstream_repository_first(client, auth, made, runs, config):
+    response = create(client, auth, fork=None, upstream="someone/thing")
+    assert response.status_code == 202
+    job = response.json()
+    assert (job["state"], job["repo"]) == ("done", "someone-else/agent-thing")
+    assert "forked someone/thing as someone-else/agent-thing" in job["output"]
+    commands = [c["command"] for c in runs]
+    assert commands[:4] == [
+        ["/usr/local/bin/gh", "api", "user", "--jq", ".login"],
+        ["/usr/local/bin/gh", "api", "repos/someone-else/agent-thing", "--silent"],
+        [
+            "/usr/local/bin/gh",
+            "api",
+            "--method",
+            "POST",
+            "repos/someone/thing/forks",
+            "-f",
+            "name=agent-thing",
+            "--jq",
+            ".full_name",
+        ],
+        [
+            "/usr/local/bin/gh",
+            "api",
+            "repos/someone-else/agent-thing/commits?per_page=1",
+            "--silent",
+        ],
+    ]
+    assert "fork_url=someone-else/agent-thing" in commands[4]
+
+
+def test_waits_for_the_fork_to_be_ready(client, auth, made, runs, github, sleeps):
+    github["not_ready"] = 2
+    job = create(client, auth, fork=None, upstream="someone/thing").json()
+    assert job["state"] == "done"
+    assert sleeps == [creation_module.FORK_WAIT_SECONDS] * 2
+
+
+def test_names_the_fork_with_the_configured_prefix(
+    client, auth, app, config, runs, github
+):
+    app.state.creation = Creation(replace(config, fork_prefix="bot."), Inline())
+    config.soul_dir.mkdir()
+    (config.soul_dir / "Bartmoss_soul.md").write_text(SOUL)
+    github["fork"] = "someone-else/bot.thing"
+    job = create(client, auth, fork=None, upstream="someone/thing").json()
+    assert job["repo"] == "someone-else/bot.thing"
+    assert runs[1]["command"][2] == "repos/someone-else/bot.thing"
+    assert "name=bot.thing" in runs[2]["command"]
+
+
+@pytest.mark.parametrize(
+    "forked", [None, "someone/agent-thing", "someone-else/thing", "someone-else/a;b"]
+)
+def test_a_failed_fork_leaves_the_job_failed(client, auth, made, runs, github, forked):
+    github["fork"] = forked
+    job = create(client, auth, fork=None, upstream="someone/thing").json()
+    assert (job["state"], job["step"]) == ("failed", "fork")
+    assert [c["command"][1] for c in runs] == ["api", "api", "api"]
+
+
+@pytest.mark.parametrize("existing", [None, "HTTP 502"])
+def test_never_reuses_a_fork_that_already_exists(
+    client, auth, made, runs, github, existing
+):
+    github["existing"] = existing
+    job = create(client, auth, fork=None, upstream="someone/thing").json()
+    assert (job["state"], job["step"]) == ("failed", "fork")
+    assert len(runs) == 2
+    if existing is None:
+        assert "someone-else/agent-thing already exists" in job["output"]
+
+
+def test_notes_a_fork_that_never_becomes_ready(
+    client, auth, made, runs, github, sleeps
+):
+    github["not_ready"] = creation_module.FORK_WAIT_ATTEMPTS
+    job = create(client, auth, fork=None, upstream="someone/thing").json()
+    assert "still has no commits to clone; trying anyway" in job["output"]
+    assert len(sleeps) == creation_module.FORK_WAIT_ATTEMPTS
+    assert job["state"] == "done"
+
+
+@pytest.mark.parametrize(
+    "owners, allowed",
+    [(["*"], True), (["Someone"], True), (["other"], False), ([], False)],
+)
+def test_upstream_owners_can_be_limited(
+    client, auth, app, config, runs, owners, allowed
+):
+    limited = replace(config, allowed_upstream_owners=tuple(owners))
+    app.state.creation = Creation(limited, Inline())
+    config.soul_dir.mkdir()
+    (config.soul_dir / "Bartmoss_soul.md").write_text(SOUL)
+    response = create(client, auth, fork=None, upstream="someone/thing")
+    if allowed:
+        assert response.status_code == 202
+    else:
+        assert response.status_code == 403
+        assert response.json()["error"] == "owner_not_allowed"
+        assert runs == []
+
+
+@pytest.mark.parametrize("upstream", ["someone", "someone/..", "-x/thing", "a/b c"])
+def test_refuses_bad_upstream_names(client, auth, made, runs, upstream):
+    response = create(client, auth, fork=None, upstream=upstream)
+    assert response.json()["error"] == "invalid_repo"
+    assert runs == []
+
+
+def test_needs_gh_only_to_fork(client, auth, made, runs, monkeypatch):
+    monkeypatch.setattr(
+        creation_module.shutil,
+        "which",
+        lambda name: None if name == "gh" else f"/usr/local/bin/{name}",
+    )
+    response = create(client, auth, fork=None, upstream="someone/thing")
+    assert response.status_code == 503
+    assert response.json()["error"] == "gh_unavailable"
+    assert create(client, auth).status_code == 202
 
 
 def test_refuses_owners_that_are_not_allowed(client, auth, made, runs):
@@ -339,3 +502,9 @@ def test_creation_is_audited(client, auth, made, runs, config):
         "Bartmoss",
         job["id"],
     )
+
+
+def test_upstream_is_audited(client, auth, made, runs, config):
+    create(client, auth, fork=None, upstream="someone/thing")
+    record = json.loads(config.audit_log.read_text().splitlines()[-1])
+    assert record["upstream"] == "someone/thing"
