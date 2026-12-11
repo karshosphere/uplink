@@ -10,18 +10,20 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from uplink import devenv
 from uplink.config import Config
+from uplink.devenv import COMPOSE_FILE
 from uplink.errors import UplinkError
 
 if TYPE_CHECKING:
     from uplink.docker_ops import Containers
 
 PROJECT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-COMPOSE_FILE = "compose.yaml"
 OUTPUT_LIMIT = 64 * 1024
 SYSTEMD_TIMEOUT_SECONDS = 30
 REMOTE_UNIT_PREFIX = "uplink-remote-"
 SYSTEMCTL_UNIT_NOT_LOADED = 5
+COMPOSE_ACTIONS = {"up": ("up", "-d"), "down": ("stop",), "restart": ("restart",)}
 
 
 def valid_project_name(name: str) -> bool:
@@ -141,13 +143,22 @@ class Projects:
             for name in self._names()
         ]
 
-    def _d(self) -> str:
-        d = shutil.which(self.config.d_command)
-        if d is None:
-            raise UplinkError(
-                503, "d_unavailable", f"{self.config.d_command} is not on the PATH"
-            )
-        return d
+    def _env_dir(self, name: str) -> Path:
+        return self.config.envs_dir.resolve() / slugify(name)
+
+    def _container(self, name: str) -> str:
+        return env_value(self._env_dir(name), "PROJECT_SLUG") or slugify(name)
+
+    def _compose(self, name: str, path: Path, docker: str, action: str) -> dict:
+        if action == "up":
+            try:
+                devenv.ensure_claude_dirs()
+            except OSError as e:
+                raise UplinkError(
+                    500, "setup_failed", f"could not create Claude's folders: {e}"
+                ) from None
+        command = devenv.compose(docker, self._env_dir(name), *COMPOSE_ACTIONS[action])
+        return self._run(command, path, devenv.compose_env())
 
     def _systemd(self) -> tuple[str, str]:
         systemctl, systemd_run = shutil.which("systemctl"), shutil.which("systemd-run")
@@ -167,11 +178,12 @@ class Projects:
         finally:
             lock.release()
 
-    def _run(self, command: list[str], path: Path) -> dict:
+    def _run(self, command: list[str], path: Path, env: dict[str, str]) -> dict:
         try:
             done = subprocess.run(
                 command,
                 cwd=path,
+                env=env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -193,11 +205,11 @@ class Projects:
             "stderr": _tail(done.stderr),
         }
 
-    def run_d(self, name: str, action: str) -> dict:
+    def run_compose(self, name: str, action: str) -> dict:
         path = self._actionable(name)
-        d = self._d()
+        docker = devenv.docker()
         with self._busy(name):
-            return self._run([d, action], path)
+            return self._compose(name, path, docker, action)
 
     def _systemctl(self, systemctl: str, *args: str) -> int:
         try:
@@ -230,7 +242,11 @@ class Projects:
             return None
         return {"unit": unit, "status": "failed", "detail": _tail(done.stderr)}
 
-    def _start_remote(self, unit: str, systemd_run: str, d: str, path: Path) -> dict:
+    def _start_remote(
+        self, unit: str, systemd_run: str, docker: str, name: str, path: Path
+    ) -> dict:
+        container = self._container(name)
+        character = env_value(self._env_dir(name), "CHARACTER") or container
         # its own unit, so the session outlives a restart of uplink and logs to the journal
         try:
             done = subprocess.run(
@@ -242,8 +258,7 @@ class Projects:
                     "--quiet",
                     f"--working-directory={path}",
                     "--",
-                    d,
-                    "cr",
+                    *devenv.remote_command(docker, path, container, character),
                 ],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -258,23 +273,25 @@ class Projects:
 
     def restart(self, name: str) -> dict:
         path = self._actionable(name)
-        d = self._d()
+        docker = devenv.docker()
         systemctl, systemd_run = self._systemd()
         unit = REMOTE_UNIT_PREFIX + slugify(name)
         with self._busy(name):
             stop_failure = self._stop_remote(unit, systemctl)
-            result = self._run([d, "restart"], path)
+            result = self._compose(name, path, docker, "restart")
             if result["exit_code"] != 0:
                 result["remote"] = None
             elif stop_failure:
                 result["remote"] = stop_failure
             else:
-                result["remote"] = self._start_remote(unit, systemd_run, d, path)
+                result["remote"] = self._start_remote(
+                    unit, systemd_run, docker, name, path
+                )
         return result
 
     def ensure_running(self, name: str) -> dict:
         path = self._actionable(name)
-        d = self._d()
+        docker = devenv.docker()
         systemctl, systemd_run = self._systemd()
         unit = REMOTE_UNIT_PREFIX + slugify(name)
         with self._busy(name):
@@ -284,11 +301,13 @@ class Projects:
             )
             result = {"started": not running, "up": None, "remote": None}
             if not running:
-                result["up"] = self._run([d, "up"], path)
+                result["up"] = self._compose(name, path, docker, "up")
                 if result["up"]["exit_code"] != 0:
                     return result
             if self._systemctl(systemctl, "is-active", "--quiet", unit) == 0:
                 result["remote"] = {"unit": unit, "status": "already_running"}
             else:
-                result["remote"] = self._start_remote(unit, systemd_run, d, path)
+                result["remote"] = self._start_remote(
+                    unit, systemd_run, docker, name, path
+                )
         return result

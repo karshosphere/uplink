@@ -6,6 +6,7 @@ import pytest
 
 from tests.devenv import make_env, make_project
 from tests.fake_docker import FakeDocker
+from uplink import devenv
 from uplink import projects as projects_module
 from uplink.docker_ops import Containers
 from uplink.errors import UplinkError
@@ -95,12 +96,28 @@ def test_lists_nothing_without_projects_dir(client, auth, fake, root):
     assert client.get("/projects", headers=auth).json() == {"projects": []}
 
 
-@pytest.mark.parametrize("action", ["up", "down"])
-def test_runs_d_in_the_project(client, auth, fake, runs, root, config, action):
+def compose(config, project, *args):
+    env_dir = config.envs_dir.resolve() / project
+    return [
+        "/usr/local/bin/docker",
+        "compose",
+        "--project-directory",
+        str(env_dir),
+        "-f",
+        str(env_dir / "compose.yaml"),
+        *args,
+    ]
+
+
+@pytest.mark.parametrize("action, args", [("up", ["up", "-d"]), ("down", ["stop"])])
+def test_runs_compose_for_the_project(
+    client, auth, fake, runs, root, config, monkeypatch, action, args
+):
+    monkeypatch.setenv("PROJECT_ROOT", "/somewhere/else")
     response = client.post(f"/projects/blog/{action}", headers=auth)
     assert response.status_code == 200
     assert response.json() == {
-        "command": ["/usr/local/bin/d", action],
+        "command": compose(config, "blog", *args),
         "exit_code": 0,
         "timed_out": False,
         "stdout": "started\n",
@@ -110,6 +127,32 @@ def test_runs_d_in_the_project(client, auth, fake, runs, root, config, action):
     assert call["cwd"] == (root / "blog").resolve()
     assert call["timeout"] == config.command_timeout_seconds
     assert call["stdin"] == subprocess.DEVNULL
+    assert "PROJECT_ROOT" not in call["env"]
+
+
+def test_up_makes_the_folders_claude_mounts(client, auth, fake, runs, home):
+    client.post("/projects/blog/up", headers=auth)
+    blackice = home / ".local/blackice"
+    assert (blackice / "claude").is_dir()
+    assert (blackice / "configs/vim").is_file()
+    settings = (blackice / "claude-managed/managed-settings.json").read_text()
+    assert '"allowManagedHooksOnly": true' in settings
+
+
+def test_up_keeps_existing_managed_settings(client, auth, fake, runs, home):
+    settings = home / ".local/blackice/claude-managed/managed-settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text("{}\n")
+    client.post("/projects/blog/up", headers=auth)
+    assert settings.read_text() == "{}\n"
+
+
+def test_up_reports_folders_it_cannot_make(client, auth, fake, runs, home):
+    (home / ".local").write_text("in the way")
+    response = client.post("/projects/blog/up", headers=auth)
+    assert response.status_code == 500
+    assert response.json()["error"] == "setup_failed"
+    assert runs == []
 
 
 @pytest.mark.parametrize("action", ["up", "down"])
@@ -171,18 +214,18 @@ def test_refuses_a_second_action_while_one_runs(client, auth, fake, runs, app):
     assert runs == []
 
 
-def test_missing_d(client, auth, fake, monkeypatch, runs):
-    monkeypatch.setattr(projects_module.shutil, "which", lambda name: None)
+def test_missing_docker(client, auth, fake, monkeypatch, runs):
+    monkeypatch.setattr(devenv.shutil, "which", lambda name: None)
     response = client.post("/projects/blog/up", headers=auth)
     assert response.status_code == 503
-    assert response.json()["error"] == "d_unavailable"
+    assert response.json()["error"] == "docker_unavailable"
 
 
-def test_audits_d(client, auth, fake, runs, config):
+def test_audits_compose(client, auth, fake, runs, config):
     client.post("/projects/blog/up", headers=auth)
     record = json.loads(config.audit_log.read_text().splitlines()[-1])
     assert record["project"] == "blog"
-    assert record["command"] == ["/usr/local/bin/d", "up"]
+    assert record["command"] == compose(config, "blog", "up", "-d")
     assert record["exit_code"] == 0
 
 
@@ -199,7 +242,30 @@ SYSTEMD_RUN_BLOG = [
 ]
 
 
-def test_restart_restarts_then_starts_remote_control(client, auth, fake, runs, root):
+def remote_control(path, container, name):
+    return [
+        "--",
+        "/bin/sh",
+        "-c",
+        devenv.REMOTE_SCRIPT,
+        "sh",
+        "/usr/local/bin/docker",
+        "exec",
+        "-w",
+        str(path),
+        container,
+        "claude",
+        "remote-control",
+        "--permission-mode",
+        "auto",
+        "--name",
+        name,
+    ]
+
+
+def test_restart_restarts_then_starts_remote_control(
+    client, auth, fake, runs, root, config
+):
     response = client.post("/projects/blog/restart", headers=auth)
     assert response.status_code == 200
     body = response.json()
@@ -207,11 +273,26 @@ def test_restart_restarts_then_starts_remote_control(client, auth, fake, runs, r
     assert body["remote"] == {"unit": "uplink-remote-blog", "status": "started"}
     stop, restart, remote = commands(runs)
     assert stop == ["/usr/local/bin/systemctl", "--user", "stop", "uplink-remote-blog"]
-    assert restart == ["/usr/local/bin/d", "restart"]
+    assert restart == compose(config, "blog", "restart")
     assert runs[1]["cwd"] == (root / "blog").resolve()
     assert remote[:5] == SYSTEMD_RUN_BLOG
-    assert remote[5] == f"--working-directory={(root / 'blog').resolve()}"
-    assert remote[-3:] == ["--", "/usr/local/bin/d", "cr"]
+    path = (root / "blog").resolve()
+    assert remote[5] == f"--working-directory={path}"
+    assert remote[6:] == remote_control(path, "blog", "blog")
+
+
+def test_remote_control_goes_by_the_character_in_the_named_container(
+    client, auth, fake, runs, root, config
+):
+    env = config.envs_dir / "blog" / ".env"
+    env.write_text(
+        f"PROJECT_SLUG=blog-dev\nPROJECT_ROOT={root / 'blog'}\nCHARACTER=Alt Cunningham\n"
+    )
+    client.post("/projects/blog/restart", headers=auth)
+    remote = commands(runs)[-1]
+    assert remote[6:] == remote_control(
+        (root / "blog").resolve(), "blog-dev", "Alt Cunningham"
+    )
 
 
 def test_restart_skips_remote_control_when_restart_fails(
@@ -279,14 +360,14 @@ def test_restart_reports_a_stop_that_hangs(client, auth, fake, monkeypatch, runs
     assert not any("systemd-run" in c[0] for c in commands(runs))
 
 
-def test_ensure_running_starts_a_stopped_project(client, auth, fake, runs):
+def test_ensure_running_starts_a_stopped_project(client, auth, fake, runs, config):
     body = client.post("/projects/shop/ensure-running", headers=auth).json()
     assert body["started"] is True
-    assert body["up"]["command"] == ["/usr/local/bin/d", "up"]
+    assert body["up"]["command"] == compose(config, "shop", "up", "-d")
     assert body["up"]["exit_code"] == 0
     assert body["remote"] == {"unit": "uplink-remote-shop", "status": "started"}
     assert [c[:3] for c in commands(runs)] == [
-        ["/usr/local/bin/d", "up"],
+        compose(config, "shop")[:3],
         ["/usr/local/bin/systemctl", "--user", "is-active"],
         ["/usr/local/bin/systemd-run", "--user", "--unit=uplink-remote-shop"],
     ]
@@ -297,7 +378,7 @@ def test_ensure_running_leaves_a_running_project_up(client, auth, fake, runs):
     assert body["started"] is False
     assert body["up"] is None
     assert body["remote"]["status"] == "started"
-    assert ["/usr/local/bin/d", "up"] not in commands(runs)
+    assert not any(c[1] == "compose" for c in commands(runs))
 
 
 def test_ensure_running_keeps_a_running_remote_session(
@@ -309,7 +390,9 @@ def test_ensure_running_keeps_a_running_remote_session(
     assert not any("systemd-run" in c[0] for c in commands(runs))
 
 
-def test_ensure_running_stops_when_up_fails(client, auth, fake, monkeypatch, runs):
+def test_ensure_running_stops_when_up_fails(
+    client, auth, fake, monkeypatch, runs, config
+):
     def run(command, **kwargs):
         runs.append({"command": command, **kwargs})
         return SimpleNamespace(returncode=1, stdout="", stderr="build failed\n")
@@ -318,7 +401,7 @@ def test_ensure_running_stops_when_up_fails(client, auth, fake, monkeypatch, run
     body = client.post("/projects/shop/ensure-running", headers=auth).json()
     assert body["up"]["exit_code"] == 1
     assert body["remote"] is None
-    assert commands(runs) == [["/usr/local/bin/d", "up"]]
+    assert commands(runs) == [compose(config, "shop", "up", "-d")]
 
 
 def test_remote_control_that_fails_to_start_is_reported(

@@ -34,7 +34,8 @@ class Config:
     protected_projects: tuple[str, ...] = ("Judy",)
     disk_mounts: tuple[str, ...] = ("/", "/home")
     command_timeout_seconds: int = 900
-    d_command: str = "d"
+    copier_command: str = "copier"
+    template: str = "gh:karshosphere/agent-base"
     gh_command: str = "gh"
     fork_prefix: str = "agent-"
 
@@ -59,6 +60,9 @@ _LIST_KEYS = {
     "allowed_upstream_owners",
 }
 
+# from releases that ran devenv.sh, skipped so existing configs still load
+_RETIRED_KEYS = {"d_command"}
+
 
 def _coerce(key: str, value):
     if key in _PATH_KEYS:
@@ -69,7 +73,7 @@ def _coerce(key: str, value):
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise ConfigError(f"{key} must be a list of strings")
         return tuple(value)
-    if key in {"d_command", "gh_command"}:
+    if key in {"copier_command", "template", "gh_command"}:
         if not isinstance(value, str) or not value:
             raise ConfigError(f"{key} must be a non-empty string")
         return value
@@ -94,4 +98,10 @@ def load_config(path: Path | None = None) -> Config:
             raw = tomllib.load(f)
         except tomllib.TOMLDecodeError as e:
             raise ConfigError(f"{path}: {e}") from e
-    return Config(**{key: _coerce(key, value) for key, value in raw.items()})
+    return Config(
+        **{
+            key: _coerce(key, value)
+            for key, value in raw.items()
+            if key not in _RETIRED_KEYS
+        }
+    )

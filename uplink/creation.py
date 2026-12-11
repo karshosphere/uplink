@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from uplink import devenv
 from uplink.config import Config
 from uplink.errors import UplinkError
 from uplink.projects import env_value, project_for_env, slugify, valid_project_name
@@ -64,7 +65,7 @@ class Request:
 
 
 class Creation:
-    """Creates projects with devenv init, one at a time, as background jobs."""
+    """Creates projects from agent-base, one at a time, as background jobs."""
 
     def __init__(self, config: Config, executor: Executor | None = None):
         self.config = config
@@ -184,7 +185,7 @@ class Creation:
             raise UplinkError(
                 400, "invalid_character", f"not a character name: {character!r}"
             )
-        d = _which(self.config.d_command, "d_unavailable")
+        copier = _which(self.config.copier_command, "copier_unavailable")
         gh = _which(self.config.gh_command, "gh_unavailable") if upstream else None
         soul = self._read_soul(name)
         with self._lock:
@@ -194,7 +195,7 @@ class Creation:
             while len(self._jobs) > JOBS_KEPT:
                 self._jobs.popitem(last=False)
             self._pending[job.id] = Request(name, repo, upstream, character, soul)
-        self._executor.submit(self._run, job, d, gh)
+        self._executor.submit(self._run, job, copier, gh)
         return job
 
     def get(self, job_id: str) -> Job:
@@ -208,12 +209,7 @@ class Creation:
         job.output = (job.output + text)[-OUTPUT_LIMIT:]
 
     def _env(self) -> dict[str, str]:
-        # a caller must never pick devenv's template, so only uplink's own settings reach it
-        env = {k: v for k, v in os.environ.items() if not k.startswith("DEVENV_")}
-        env["DEVENV_PROJECTS"] = str(self.config.projects_dir)
-        env["DEVENV_HOME"] = str(self.config.envs_dir)
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
-        return env
+        return {**os.environ, "GIT_CONFIG_NOSYSTEM": "1"}
 
     def _step(self, job: Job, step: str, command: list[str], cwd: Path) -> bool:
         job.step = step
@@ -325,11 +321,11 @@ class Creation:
             time.sleep(FORK_WAIT_SECONDS)
         self._log(job, f"{forked} still has no commits to clone; trying anyway\n")
 
-    def _run(self, job: Job, d: str, gh: str | None) -> None:
+    def _run(self, job: Job, copier: str, gh: str | None) -> None:
         request = self._pending[job.id]
         job.state = "running"
         try:
-            ok = self._create(job, d, gh, request)
+            ok = self._create(job, copier, gh, request)
         except Exception as e:
             self._log(job, f"\n{type(e).__name__}: {e}\n")
             ok = False
@@ -341,23 +337,69 @@ class Creation:
             job.step = None
         job.finished_at = _now()
 
-    def _create(self, job: Job, d: str, gh: str | None, request: Request) -> bool:
+    def _init(self, job: Job, copier: str, request: Request, repo: str) -> bool:
+        projects_dir = self.config.projects_dir
+        command = [
+            copier,
+            "copy",
+            "--trust",
+            "--defaults",
+            "--data",
+            f"projects_dir={projects_dir}",
+            "--data",
+            f"project_name={request.name}",
+            "--data",
+            f"project_slug={slugify(request.name)}",
+            "--data",
+            f"fork_url={repo}",
+            "--data",
+            f"character={request.character}",
+            self.config.template,
+            str(projects_dir / request.name),
+        ]
+        return self._step(job, "init", command, projects_dir)
+
+    def _place_env(self, job: Job, request: Request) -> bool:
+        envs_dir = self.config.envs_dir
+        slug = slugify(request.name)
+        project = self.config.projects_dir / request.name
+        job.step = "env"
+        try:
+            devenv.move_host_files(project, envs_dir / slug)
+            devenv.ensure_claude_dirs()
+        except OSError as e:
+            self._log(job, f"{e}\n")
+            return False
+        # every container definition lives in one repository, created on first use
+        if not (envs_dir / ".git").exists():
+            if not self._step(job, "env", ["git", "init", "-q"], envs_dir):
+                return False
+        return self._step(
+            job, "env", ["git", "add", "--", slug], envs_dir
+        ) and self._step(
+            job,
+            "env",
+            [
+                "git",
+                "commit",
+                "-q",
+                "-m",
+                f"{slug}: compose file and environment for {project}",
+                "--",
+                slug,
+            ],
+            envs_dir,
+        )
+
+    def _create(self, job: Job, copier: str, gh: str | None, request: Request) -> bool:
         repo = request.repo
         if request.upstream is not None:
             repo = self._fork(job, gh, request.upstream)
             if repo is None:
                 return False
-        command = [
-            d,
-            "init",
-            request.name,
-            "--defaults",
-            "--data",
-            f"fork_url={repo}",
-            "--data",
-            f"character={request.character}",
-        ]
-        if not self._step(job, "init", command, self.config.projects_dir):
+        if not self._init(job, copier, request, repo):
+            return False
+        if not self._place_env(job, request):
             return False
         project = self.config.projects_dir / request.name
         job.step = "soul"
