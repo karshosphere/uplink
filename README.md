@@ -111,11 +111,11 @@ addressing a container by ID does not get round them.
 | Method | Path                  | Does                                                  |
 | ------ | --------------------- | ----------------------------------------------------- |
 | GET    | `/projects`           | folders in `projects_dir` that devenv set up, and their containers |
-| POST   | `/projects/{name}/up` | `d up` in the project folder                          |
-| POST   | `/projects/{name}/down` | `d down` in the project folder                      |
-| POST   | `/projects/{name}/restart` | `d restart`, then Claude remote control with `d cr` |
-| POST   | `/projects/{name}/ensure-running` | `d up` only if nothing is running, then `d cr` unless it already runs |
-| POST   | `/projects`           | create a project with `d init`, as a job; answers `202` |
+| POST   | `/projects/{name}/up` | start the project's container, building it if needed |
+| POST   | `/projects/{name}/down` | stop the project's container, without removing it   |
+| POST   | `/projects/{name}/restart` | restart the container, then start Claude remote control in it |
+| POST   | `/projects/{name}/ensure-running` | start the container only if it is not running, then remote control unless it already runs |
+| POST   | `/projects`           | create a project from agent-base, as a job; answers `202` |
 | GET    | `/jobs/{id}`          | a creation job's state, step and output              |
 | GET    | `/characters`         | each project and the character it plays              |
 
@@ -124,12 +124,25 @@ A project name must match `^[A-Za-z0-9][A-Za-z0-9._-]*$` and be a real folder
 directly inside `projects_dir` (not a symlink). Its compose file must be at
 `envs_dir/<slug>/compose.yaml`, where the slug is the folder name in lower case,
 as devenv names it, and the `.env` beside it must give that folder as
-`PROJECT_ROOT`. Anything else is refused before `d` runs.
+`PROJECT_ROOT`. Anything else is refused before Docker is touched.
 Projects in `protected_projects` are listed, marked `"protected": true`, but
 `up`, `down`, `restart` and `ensure-running` on them get `403 protected`.
 
+Uplink does what agent-base's `devenv.sh` would, without needing it on the host. `up`,
+`down` and `restart` run `docker compose up -d`, `stop` and `restart` against the
+project's compose file in `envs_dir`, leaving out any `PROJECT_ROOT`,
+`PROJECT_SLUG`, `CHARACTER` or `CHARACTER_SLUG` in Uplink's own environment so the
+project's `.env` decides them. Before starting a container, `up` makes the folders
+every compose file mounts, `~/.local/blackice/claude`, `claude-managed` and
+`configs/vim`, since Docker would otherwise make them owned by root, and writes
+`claude-managed/managed-settings.json` if there is none. It answers
+`500 setup_failed` when it cannot.
+
 `restart` and `ensure-running` start Claude remote control in the project's
-container with `d cr`, once the container is up. It runs as its own systemd user
+container once it is up: `claude remote-control --permission-mode auto`, named
+after the project's character, or its container when it has none. It resumes the
+last session with `--continue`, and starts a new one when there is nothing to
+resume. It runs as its own systemd user
 unit, `uplink-remote-<slug>`, so the session outlives a restart of Uplink, and its
 output is in `journalctl --user -u uplink-remote-<slug>`. `restart` stops that
 unit before restarting the container, and reports `remote` as failed without
@@ -144,8 +157,10 @@ or `repo` in place of `fork` for a repository that is not a fork, or `upstream`
 for any other GitHub repository, which Uplink forks first. It answers
 `202` with a job, and `GET /jobs/{id}` follows it through its steps: `fork`, only
 for `upstream`, forks the repository with the host's `gh` login, `init`
-runs `d init` to clone the repository as `main/` and render the project from
-agent-base, `soul` puts the soul in place, and `commit` commits it. The job is
+runs `copier copy` to render the project from `template` and clone the repository
+as `main/`, `env` moves the compose file, `.env` and `.copier-answers.yml` into
+`envs_dir` and commits them to the git repository there, which it creates on first
+use, `soul` puts the soul in place, and `commit` commits it. The job is
 `queued`, `running`, `done` or `failed`, and a failed job names the step it
 stopped at and leaves what it made in place. The new container is left stopped.
 
@@ -172,10 +187,10 @@ Before a job is queued, the request is refused when:
 
 The soul is read once, when the request arrives, and never through a symlink: the
 soul folder belongs to an agent, which could otherwise point it at a secret.
-Uplink builds every argument to `d init` itself, and passes it only its own
-`projects_dir` and `envs_dir`, so a request cannot choose the template, the mounts
-or the capabilities of the new container; devenv renders the compose file from
-agent-base into `envs_dir`, as for any project. Creations run one at a time, and
+Uplink builds every argument to `copier copy` itself, from its own settings, so a
+request cannot choose the template, the mounts or the capabilities of the new
+container. The compose file moves to `envs_dir` before anything starts, out of the
+project's reach, as for any project devenv makes. Creations run one at a time, and
 jobs are kept in memory, so a restart of Uplink forgets them.
 
 `GET /characters` lists each project with the character devenv recorded for it,
@@ -183,12 +198,12 @@ or `null` when it has none.
 
 Judy lives in `~/Blackwall/Judy/` like any other project. devenv keeps every
 compose file in `envs_dir`, which no container mounts, so nothing that can reach
-Uplink can change what `d up` runs. That matters because `d up` on a hostile
-compose file would amount to root on the host. `up` does rebuild a project's
+Uplink can change what `up` runs. That matters because `docker compose up` on a
+hostile compose file would amount to root on the host. `up` does rebuild a project's
 image from its `.shard/Dockerfile`, which that project's agent can edit, but the
 compose file still decides the mounts and drops every capability.
 
-`up` and `down` run synchronously, so `d up` can take minutes while it builds.
+`up` and `down` run synchronously, so `up` can take minutes while it builds.
 The response carries the command, its exit code and the last 64 KiB of stdout
 and stderr. A run longer than `command_timeout_seconds` is killed and comes back
 with `"timed_out": true`. Only one action runs per project at a time; a second
@@ -241,16 +256,19 @@ protected    = ["judy"]
 protected_projects = ["Judy"]
 disk_mounts  = ["/", "/home"]
 command_timeout_seconds = 900
-d_command    = "d"
+copier_command = "copier"
+template     = "gh:karshosphere/agent-base"
 gh_command   = "gh"
 fork_prefix  = "agent-"
 ```
 
-`d_command` is looked up on the service's `PATH`, which under systemd is short.
-If `d` lives somewhere like `~/bin`, give its full path. With agent-base, point
-it at devenv, as in `d_command = "/home/<you>/.local/bin/devenv"`; `down` then
-stops the project's container without removing it. `gh_command` is looked up the
-same way, and must be logged in for the service's user; forks go to that account.
+`copier_command` and `gh_command` are looked up on the service's `PATH`, which
+under systemd is short. If either lives somewhere like `~/.local/bin`, as
+`uv tool install copier` leaves it, give its full path, as in
+`copier_command = "/home/<you>/.local/bin/copier"`. `docker` and `git` must be on
+that `PATH` too. `gh` must be logged in for the service's user; forks go to that
+account. `template` is what new projects are rendered from, and only the host
+sets it. `d_command`, from releases that ran `devenv.sh`, is ignored.
 `fork_prefix` may hold only letters, digits, `.`, `_` and `-`, and can be empty.
 
 ## Audit log
@@ -282,7 +300,7 @@ curl -s --unix-socket "$sock" -X POST http://uplink/containers/judy/stop \
 curl -s --unix-socket "$sock" http://uplink/projects \
      -H "Authorization: Bearer $token"                  # every project devenv set up
 curl -s --unix-socket "$sock" -X POST http://uplink/projects/uplink/up \
-     -H "Authorization: Bearer $token"                  # exit code and output of d up
+     -H "Authorization: Bearer $token"                  # exit code and output of docker compose up
 tail -n 2 ~/.local/state/uplink/audit.log
 ```
 
