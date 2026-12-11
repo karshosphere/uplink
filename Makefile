@@ -24,7 +24,7 @@ test:
 
 release:
 	rm -rf dist
-	uv build --out-dir dist
+	uv build --no-create-gitignore --out-dir dist
 
 # Host service tasks, run on the host rather than in a container.
 

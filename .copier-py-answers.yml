@@ -1,8 +1,9 @@
 
 # .copier-py-answers.yml.jinja
 # Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
-_commit: v4.0.0
+_commit: v4.3.0
 _src_path: gh:karshosphere/template-python
+binary_build: false
 lib_pack: []
 project_description: A narrow REST server that lets the judy container act on the
     host
