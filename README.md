@@ -6,6 +6,45 @@ There is no generic "run this command" endpoint.
 
 Agents calling Uplink from a container should start with [skills.md](skills.md).
 
+## Uplink and agent-base
+
+Uplink is the host side of a setup built with
+[agent-base](https://github.com/karshosphere/agent-base). agent-base gives each
+project its own Claude Code container; Uplink lets the agents in those containers
+look after the host and each other without being handed Docker or a shell. The
+two are separate tools, but the dependency runs one way: agent-base works
+without Uplink, while most of Uplink assumes the layout agent-base and its
+`devenv` command leave behind.
+
+| Part of Uplink | Needs agent-base |
+| --- | --- |
+| `/health`, `/system/*` | no |
+| listing containers | no |
+| starting, stopping and restarting containers | yes: only containers whose compose project lives in `envs_dir` |
+| `/projects` and its actions | yes |
+| creating projects, `/characters` | yes |
+
+What Uplink relies on, and has to follow if agent-base changes it:
+
+- every project is a folder directly inside `projects_dir`, and its compose file,
+  `.env` and `.copier-answers.yml` live in `envs_dir/<slug>`, out of every
+  container's reach;
+- the slug is the folder name in lower case, with every run of characters other
+  than letters, digits, `_` and `-` turned into a single `-`;
+- the `.env` gives `PROJECT_ROOT`, `PROJECT_SLUG`, which names the container, and
+  `CHARACTER`, the name the agent goes by;
+- the template's questions, such as `fork_url` and `character`, and its rule for
+  character names;
+- the project's soul at `.shard/soul.md`;
+- the folders every compose file mounts from `~/.local/blackice`, `claude`,
+  `claude-managed` and `configs/vim`, which `up` makes before starting a container;
+- the container mounts the project at the same path as on the host and has
+  `claude` installed, so remote control can run in it.
+
+Nothing in agent-base refers to Uplink. A host without Uplink runs its projects
+with `devenv` by hand; Uplink adds a fixed, audited way for the agents to do the
+same few things themselves.
+
 [![Copier](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/copier-org/copier/master/img/badge/badge-grayscale-inverted-border-orange.json)](https://github.com/karshosphere/template-python)
 
 ## How it is reached
