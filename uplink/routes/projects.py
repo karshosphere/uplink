@@ -14,9 +14,9 @@ def list_projects(request: Request):
     return {"projects": projects(request).list()}
 
 
-def _run_d(request: Request, name: str, action: str) -> dict:
+def _run_compose(request: Request, name: str, action: str) -> dict:
     audit.note(request, project=name, action=action)
-    result = projects(request).run_d(name, action)
+    result = projects(request).run_compose(name, action)
     audit.note(
         request,
         command=result["command"],
@@ -28,12 +28,12 @@ def _run_d(request: Request, name: str, action: str) -> dict:
 
 @router.post("/{name}/up")
 def up(request: Request, name: str):
-    return _run_d(request, name, "up")
+    return _run_compose(request, name, "up")
 
 
 @router.post("/{name}/down")
 def down(request: Request, name: str):
-    return _run_d(request, name, "down")
+    return _run_compose(request, name, "down")
 
 
 @router.post("/{name}/restart")

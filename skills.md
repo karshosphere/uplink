@@ -96,8 +96,8 @@ compose file lives on the host, out of every container's reach.
 | Call | Does |
 | --- | --- |
 | `GET /projects` | lists projects: `name`, `path`, `protected`, and `containers` (each with `name`, `state`, `status`) |
-| `POST /projects/{name}/up` | runs `d up` in the project folder |
-| `POST /projects/{name}/down` | runs `d down` in the project folder |
+| `POST /projects/{name}/up` | starts the project's container, building its image if needed |
+| `POST /projects/{name}/down` | stops the project's container, without removing it |
 | `POST /projects/{name}/restart` | restarts the project's container, then starts Claude remote control in it |
 | `POST /projects/{name}/ensure-running` | brings the project up if it is not running, and starts remote control unless it already runs |
 | `POST /projects` | creates a new project, as a job; see below |
@@ -116,7 +116,7 @@ The response tells you how it went:
 
 ```json
 {
-  "command": ["/usr/local/bin/d", "up"],
+  "command": ["/usr/bin/docker", "compose", "--project-directory", "...", "-f", "...", "up", "-d"],
   "exit_code": 0,
   "timed_out": false,
   "stdout": "...",
@@ -125,7 +125,7 @@ The response tells you how it went:
 ```
 
 - A `200` only means Uplink ran the command. Check `exit_code`: anything other
-  than `0` means `d` itself failed, and `stderr` usually says why.
+  than `0` means `docker compose` itself failed, and `stderr` usually says why.
 - `"timed_out": true` means the run was killed at the host's limit and
   `exit_code` is `null`.
 - `stdout` and `stderr` hold the last 64 KiB of output each.
@@ -140,7 +140,7 @@ back:
 
 ```json
 {
-  "command": ["/usr/local/bin/d", "restart"],
+  "command": ["/usr/bin/docker", "compose", "--project-directory", "...", "-f", "...", "restart"],
   "exit_code": 0,
   "timed_out": false,
   "stdout": "...",
@@ -154,7 +154,7 @@ back:
 ```json
 {
   "started": true,
-  "up": {"command": ["/usr/local/bin/d", "up"], "exit_code": 0, "...": "..."},
+  "up": {"command": ["/usr/bin/docker", "compose", "...", "up", "-d"], "exit_code": 0, "...": "..."},
   "remote": {"unit": "uplink-remote-blog", "status": "started"}
 }
 ```
@@ -197,7 +197,7 @@ uplink GET /jobs/<id>
 ```
 
 - `state` is `queued`, `running`, `done` or `failed`; `step` is `fork` (only for
-  `upstream`), `init`, `soul` or `commit` while it runs, and on failure names the step that failed.
+  `upstream`), `init`, `env`, `soul` or `commit` while it runs, and on failure names the step that failed.
 - `output` holds the tail of what the job printed; read it when a job fails.
 - A failed job leaves the half-made project in place. Report it rather than
   asking again: the name is now taken.
@@ -233,10 +233,11 @@ with `null` for a project that plays no character.
 | 409 | `already_exists` | a project, or a creation in progress, already has that name | pick another name |
 | 409 | `character_taken` | another project already plays that character | pick another character |
 | 422 | `invalid_request` | the request body is malformed or has unknown fields | fix the body |
+| 500 | `setup_failed` | `up` could not make the folders the container mounts | report it; nothing was started |
 | 502 | `docker_error` | Docker refused the action | read `detail`; retrying the same action rarely helps |
-| 503 | `docker_unavailable` | Uplink cannot reach Docker | wait and try once more; report it if it persists |
+| 503 | `docker_unavailable` | Uplink cannot reach Docker, or the host has no `docker` command | wait and try once more; report it if it persists |
 | 503 | `gh_unavailable` | the host's `gh` cannot be found, which `upstream` needs | use `fork` or `repo`, or report it |
-| 503 | `d_unavailable` | the host's `d` script cannot be found | report it; nothing on your side will fix it |
+| 503 | `copier_unavailable` | the host's `copier` cannot be found, which creating a project needs | report it; nothing on your side will fix it |
 | 503 | `systemd_unavailable` | the host has no `systemctl` or `systemd-run`, which `restart` and `ensure-running` need | report it; nothing was changed |
 
 A `403` is an answer, not a fault. Do not look for another way to do the same

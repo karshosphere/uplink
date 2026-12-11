@@ -44,7 +44,8 @@ protected = ["judy", "db"]
 protected_projects = ["Judy", "infra"]
 disk_mounts = ["/"]
 command_timeout_seconds = 60
-d_command = "/usr/local/bin/d"
+copier_command = "/home/me/.local/bin/copier"
+template = "gh:me/agent-base"
 gh_command = "/usr/local/bin/gh"
 fork_prefix = "bot-"
 """,
@@ -62,7 +63,8 @@ fork_prefix = "bot-"
     assert config.protected_projects == ("Judy", "infra")
     assert config.disk_mounts == ("/",)
     assert config.command_timeout_seconds == 60
-    assert config.d_command == "/usr/local/bin/d"
+    assert config.copier_command == "/home/me/.local/bin/copier"
+    assert config.template == "gh:me/agent-base"
     assert config.gh_command == "/usr/local/bin/gh"
     assert config.fork_prefix == "bot-"
 
@@ -88,7 +90,8 @@ def test_env_var_picks_the_file(tmp_path, monkeypatch):
         "protected = [1]",
         "command_timeout_seconds = 0",
         "command_timeout_seconds = true",
-        'd_command = ""',
+        'copier_command = ""',
+        'template = ""',
         'fork_prefix = "a/b"',
         "fork_prefix = 1",
         "not toml at all",
@@ -97,3 +100,8 @@ def test_env_var_picks_the_file(tmp_path, monkeypatch):
 def test_rejects_bad_config(tmp_path, body):
     with pytest.raises(ConfigError):
         load_config(write(tmp_path, body))
+
+
+def test_ignores_d_command_from_earlier_releases(tmp_path):
+    config = load_config(write(tmp_path, 'd_command = "/home/me/.local/bin/devenv"'))
+    assert config == Config()

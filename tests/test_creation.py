@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -71,6 +72,22 @@ def sleeps(monkeypatch):
     return slept
 
 
+def render(command):
+    """What copier copy leaves from agent-base: the project, with its host files still inside."""
+    data = dict(a.split("=", 1) for a in command if "=" in a and not a.startswith("-"))
+    project = Path(command[-1])
+    (project / ".shard").mkdir(parents=True)
+    (project / ".shard" / "soul.md").write_text(TEMPLATE_SOUL)
+    (project / "compose.yaml").write_text("services: {}\n")
+    (project / ".copier-answers.yml").write_text(
+        "_src_path: gh:karshosphere/agent-base\n"
+    )
+    (project / ".env").write_text(
+        f"PROJECT_SLUG={data['project_slug']}\nPROJECT_ROOT={project}\n"
+        f"CHARACTER={data['character']}\n"
+    )
+
+
 @pytest.fixture
 def runs(monkeypatch, config, init_fails, github, sleeps):
     calls = []
@@ -79,20 +96,10 @@ def runs(monkeypatch, config, init_fails, github, sleeps):
         calls.append({"command": command, "cwd": cwd, "env": env})
         if command[1] == "api":
             return gh(command, github)
-        if command[1] == "init":
+        if command[1] == "copy":
             if init_fails["init"]:
                 return SimpleNamespace(returncode=1, stdout="cloning failed\n")
-            name = command[2]
-            character = next(a for a in command if a.startswith("character="))
-            project = config.projects_dir / name
-            (project / ".shard").mkdir(parents=True)
-            (project / ".shard" / "soul.md").write_text(TEMPLATE_SOUL)
-            make_env(
-                config,
-                slugify(name),
-                project_root=project,
-                character=character.split("=", 1)[1],
-            )
+            render(command)
             return SimpleNamespace(returncode=0, stdout="rendered\n")
         return SimpleNamespace(returncode=0, stdout="")
 
@@ -128,29 +135,48 @@ def test_needs_token(client, made, runs):
     assert runs == []
 
 
-def test_creates_a_project(client, auth, made, runs, config, monkeypatch):
-    monkeypatch.setenv("DEVENV_TEMPLATE", "gh:someone/evil")
+def test_creates_a_project(client, auth, made, runs, config, home):
     response = create(client, auth)
     assert response.status_code == 202
     job = response.json()
     assert response.headers["location"] == f"/jobs/{job['id']}"
     assert (job["project"], job["state"], job["step"]) == ("Bartmoss", "done", None)
-    init, commit = runs
-    assert init["command"] == [
-        "/usr/local/bin/d",
-        "init",
-        "Bartmoss",
+    copy, git_init, add, env_commit, commit = runs
+    project = config.projects_dir / "Bartmoss"
+    assert copy["command"] == [
+        "/usr/local/bin/copier",
+        "copy",
+        "--trust",
         "--defaults",
+        "--data",
+        f"projects_dir={config.projects_dir}",
+        "--data",
+        "project_name=Bartmoss",
+        "--data",
+        "project_slug=bartmoss",
         "--data",
         "fork_url=karshPrime/agent-bartmoss",
         "--data",
         "character=Bartmoss",
+        "gh:karshosphere/agent-base",
+        str(project),
     ]
-    assert init["cwd"] == config.projects_dir
-    assert "DEVENV_TEMPLATE" not in init["env"]
-    assert init["env"]["DEVENV_PROJECTS"] == str(config.projects_dir)
-    assert init["env"]["DEVENV_HOME"] == str(config.envs_dir)
-    assert (config.projects_dir / "Bartmoss" / ".shard" / "soul.md").read_text() == SOUL
+    assert copy["cwd"] == config.projects_dir
+    env_dir = config.envs_dir / "bartmoss"
+    for file in ["compose.yaml", ".env", ".copier-answers.yml"]:
+        assert (env_dir / file).is_file()
+        assert not (project / file).exists()
+    assert [c["cwd"] for c in (git_init, add, env_commit)] == [config.envs_dir] * 3
+    assert git_init["command"] == ["git", "init", "-q"]
+    assert add["command"] == ["git", "add", "--", "bartmoss"]
+    assert env_commit["command"][-4:] == [
+        "-m",
+        f"bartmoss: compose file and environment for {project}",
+        "--",
+        "bartmoss",
+    ]
+    assert (home / ".local/blackice/claude-managed/managed-settings.json").exists()
+    assert (project / ".shard" / "soul.md").read_text() == SOUL
     assert commit["cwd"] == config.projects_dir / "Bartmoss"
     assert commit["command"][-3:] == ["Soul for Bartmoss", "--", ".shard/soul.md"]
     assert "core.hooksPath=/dev/null" in commit["command"]
@@ -448,7 +474,43 @@ def test_an_unchanged_soul_is_not_committed(client, auth, made, runs, config):
     (config.soul_dir / "Bartmoss_soul.md").write_text(TEMPLATE_SOUL)
     job = create(client, auth).json()
     assert job["state"] == "done"
-    assert [c["command"][1] for c in runs] == ["init"]
+    assert [c["command"][1] for c in runs] == ["copy", "init", "add", "commit"]
+
+
+def test_reuses_the_repository_holding_every_environment(
+    client, auth, made, runs, config
+):
+    (config.envs_dir / ".git").mkdir(parents=True)
+    create(client, auth)
+    assert [c["command"][1] for c in runs][:3] == ["copy", "add", "commit"]
+
+
+def test_uses_the_template_the_host_sets(client, auth, app, config, runs):
+    app.state.creation = Creation(
+        replace(config, template="gh:karshPrime/agent-base"), Inline()
+    )
+    config.soul_dir.mkdir()
+    (config.soul_dir / "Bartmoss_soul.md").write_text(SOUL)
+    create(client, auth)
+    assert runs[0]["command"][-2] == "gh:karshPrime/agent-base"
+
+
+def test_a_failed_environment_commit_leaves_the_job_failed(
+    client, auth, made, monkeypatch, runs
+):
+    run = creation_module.subprocess.run
+
+    def failing_commit(command, **kwargs):
+        if command[:2] == ["git", "commit"] and "--" in command[-2:]:
+            if command[-1] == "bartmoss":
+                runs.append({"command": command})
+                return SimpleNamespace(returncode=1, stdout="no identity\n")
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(creation_module.subprocess, "run", failing_commit)
+    job = create(client, auth).json()
+    assert (job["state"], job["step"]) == ("failed", "env")
+    assert "no identity" in job["output"]
 
 
 def test_reports_a_job(client, auth, made, runs):
@@ -464,11 +526,11 @@ def test_unknown_job(client, auth, made):
     assert response.json()["error"] == "job_not_found"
 
 
-def test_needs_d(client, auth, made, runs, monkeypatch):
+def test_needs_copier(client, auth, made, runs, monkeypatch):
     monkeypatch.setattr(creation_module.shutil, "which", lambda name: None)
     response = create(client, auth)
     assert response.status_code == 503
-    assert response.json()["error"] == "d_unavailable"
+    assert response.json()["error"] == "copier_unavailable"
 
 
 def test_lists_characters(client, auth, made, config):
