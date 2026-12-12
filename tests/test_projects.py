@@ -441,6 +441,16 @@ def test_remote_control_that_hangs_is_reported(client, auth, fake, monkeypatch, 
 
 
 @pytest.mark.parametrize("action", ["restart", "ensure-running"])
+def test_new_actions_never_trust_folders(client, auth, fake, runs, config, action):
+    state = devenv.claude_dir() / ".claude.json"
+    state.parent.mkdir(parents=True)
+    state.write_text('{"projects": {}}')
+    client.post(f"/projects/shop/{action}", headers=auth)
+    assert state.read_text() == '{"projects": {}}'
+    assert list(state.parent.iterdir()) == [state]
+
+
+@pytest.mark.parametrize("action", ["restart", "ensure-running"])
 def test_new_actions_refuse_protected_projects(client, auth, fake, runs, action):
     response = client.post(f"/projects/Judy/{action}", headers=auth)
     assert response.status_code == 403

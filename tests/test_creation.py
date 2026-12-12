@@ -8,6 +8,7 @@ import pytest
 
 from tests.devenv import make_env, make_project
 from uplink import creation as creation_module
+from uplink import devenv
 from uplink.creation import Creation
 from uplink.projects import slugify
 
@@ -511,6 +512,66 @@ def test_a_failed_environment_commit_leaves_the_job_failed(
     job = create(client, auth).json()
     assert (job["state"], job["step"]) == ("failed", "env")
     assert "no identity" in job["output"]
+
+
+def claude_state():
+    return devenv.claude_dir() / ".claude.json"
+
+
+def test_trusts_the_new_project_for_claude(client, auth, made, runs, config):
+    devenv.claude_dir().mkdir(parents=True)
+    others = {
+        "numStartups": 12,
+        "projects": {"/home/me/Blackwall/Judy": {"hasTrustDialogAccepted": True}},
+    }
+    claude_state().write_text(json.dumps(others))
+    job = create(client, auth).json()
+    assert (job["state"], job["step"]) == ("done", None)
+    state = json.loads(claude_state().read_text())
+    project = str(config.projects_dir / "Bartmoss")
+    assert state["projects"][project] == {"hasTrustDialogAccepted": True}
+    del state["projects"][project]
+    assert state == others
+    backup = devenv.claude_dir() / ".claude.json.uplink-backup"
+    assert json.loads(backup.read_text()) == others
+
+
+def test_trust_creates_a_missing_claude_state(client, auth, made, runs, config, home):
+    job = create(client, auth).json()
+    assert job["state"] == "done"
+    assert claude_state() == home / ".local/blackice/claude/.claude.json"
+    state = json.loads(claude_state().read_text())
+    project = str(config.projects_dir / "Bartmoss")
+    assert state == {"projects": {project: {"hasTrustDialogAccepted": True}}}
+
+
+def test_trusts_even_when_the_soul_is_unchanged(client, auth, made, runs, config):
+    (config.soul_dir / "Bartmoss_soul.md").write_text(TEMPLATE_SOUL)
+    assert create(client, auth).json()["state"] == "done"
+    assert str(config.projects_dir / "Bartmoss") in claude_state().read_text()
+
+
+@pytest.mark.parametrize("body", ["{not json", "[]", '{"projects": []}'])
+def test_unusable_claude_state_fails_at_trust(client, auth, made, runs, config, body):
+    devenv.claude_dir().mkdir(parents=True)
+    claude_state().write_text(body)
+    job = create(client, auth).json()
+    assert (job["state"], job["step"]) == ("failed", "trust")
+    assert ".claude.json" in job["output"]
+    assert claude_state().read_text() == body
+
+
+def test_never_follows_a_symlinked_claude_state(
+    client, auth, made, runs, config, tmp_path
+):
+    secret = tmp_path / "secret.json"
+    secret.write_text('{"token": "hunter2"}')
+    devenv.claude_dir().mkdir(parents=True)
+    claude_state().symlink_to(secret)
+    job = create(client, auth).json()
+    assert (job["state"], job["step"]) == ("failed", "trust")
+    assert claude_state().is_symlink()
+    assert secret.read_text() == '{"token": "hunter2"}'
 
 
 def test_reports_a_job(client, auth, made, runs):
