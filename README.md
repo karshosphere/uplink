@@ -160,9 +160,12 @@ for `upstream`, forks the repository with the host's `gh` login, `init`
 runs `copier copy` to render the project from `template` and clone the repository
 as `main/`, `env` moves the compose file, `.env` and `.copier-answers.yml` into
 `envs_dir` and commits them to the git repository there, which it creates on first
-use, `soul` puts the soul in place, and `commit` commits it. The job is
-`queued`, `running`, `done` or `failed`, and a failed job names the step it
-stopped at and leaves what it made in place. The new container is left stopped.
+use, `soul` puts the soul in place, `commit` commits it, and `trust` marks the
+project's folder as trusted in Claude Code's shared
+`~/.local/blackice/claude/.claude.json`, so `ensure-running` can start its session
+without anyone answering the trust prompt on the host. The job is `queued`,
+`running`, `done` or `failed`, and a failed job names the step it stopped at and
+leaves what it made in place. The new container is left stopped.
 
 A fork is named `fork_prefix` followed by the repository's name, under whichever
 account `gh` is logged in as: with the default prefix, `someone/thing` becomes
@@ -192,6 +195,16 @@ request cannot choose the template, the mounts or the capabilities of the new
 container. The compose file moves to `envs_dir` before anything starts, out of the
 project's reach, as for any project devenv makes. Creations run one at a time, and
 jobs are kept in memory, so a restart of Uplink forgets them.
+
+The trust prompt is a real safeguard, so only creation answers it; `up`,
+`restart` and `ensure-running` never trust a folder. The trust step changes only
+the new project's `hasTrustDialogAccepted`, keeps every other key, saves the
+previous file as `.claude.json.uplink-backup` and creates the file when it is
+missing. It writes through a temporary file and a rename, and tries once more if
+a running session changed the file in the meantime. The folder is the one
+agent-base's compose file mounts into every container, so it is not a setting,
+and the file and its backup are never read or written through a symlink. A file that is not valid JSON, or cannot be read, fails the job at
+`trust` and is left as it was.
 
 `GET /characters` lists each project with the character devenv recorded for it,
 or `null` when it has none.
