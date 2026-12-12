@@ -18,6 +18,7 @@ from uplink import devenv
 from uplink.config import Config
 from uplink.errors import UplinkError
 from uplink.projects import env_value, project_for_env, slugify, valid_project_name
+from uplink.trust import TrustError, trust_folder
 
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
 # the same rule agent-base's copier.yml applies to the character answer
@@ -402,6 +403,9 @@ class Creation:
         if not self._place_env(job, request):
             return False
         project = self.config.projects_dir / request.name
+        return self._soul(job, request, project) and self._trust(job, project)
+
+    def _soul(self, job: Job, request: Request, project: Path) -> bool:
         job.step = "soul"
         shard = project / ".shard"
         if shard.is_symlink() or not shard.is_dir():
@@ -429,6 +433,17 @@ class Creation:
             ],
             project,
         )
+
+    def _trust(self, job: Job, project: Path) -> bool:
+        # only here, never on start or restart: creating the project is the deliberate act
+        job.step = "trust"
+        try:
+            trust_folder(devenv.claude_dir(), project)
+        except (OSError, TrustError) as e:
+            self._log(job, f"{e}\n")
+            return False
+        self._log(job, f"trusted {project} for Claude Code\n")
+        return True
 
 
 def _which(command: str, code: str) -> str:

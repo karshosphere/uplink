@@ -197,7 +197,11 @@ uplink GET /jobs/<id>
 ```
 
 - `state` is `queued`, `running`, `done` or `failed`; `step` is `fork` (only for
-  `upstream`), `init`, `env`, `soul` or `commit` while it runs, and on failure names the step that failed.
+  `upstream`), `init`, `env`, `soul`, `commit` or `trust` while it runs, and on failure names the step that failed.
+- `trust` marks the new project's folder as trusted in Claude Code's shared
+  `.claude.json`, so `ensure-running` can start its session without anyone
+  answering the trust prompt. Only creation does this; starting or restarting a
+  project never trusts a folder.
 - `output` holds the tail of what the job printed; read it when a job fails.
 - A failed job leaves the half-made project in place. Report it rather than
   asking again: the name is now taken.

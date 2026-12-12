@@ -50,12 +50,21 @@ def compose_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in COMPOSE_UNSET}
 
 
+def blackice() -> Path:
+    # agent-base's compose file mounts these folders from a fixed place, so they are not configurable
+    return Path.home() / ".local/blackice"
+
+
+def claude_dir() -> Path:
+    return blackice() / "claude"
+
+
 def ensure_claude_dirs() -> None:
     # made here because docker would create a missing mount source owned by root
-    root = Path.home() / ".local/blackice"
+    root = blackice()
     managed = root / "claude-managed"
     vimrc = root / "configs/vim"
-    for folder in (root / "claude", managed, vimrc.parent):
+    for folder in (claude_dir(), managed, vimrc.parent):
         folder.mkdir(parents=True, exist_ok=True)
     vimrc.touch()
     settings = managed / "managed-settings.json"
