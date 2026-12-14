@@ -65,7 +65,8 @@ curl --unix-socket ~/.local/state/uplink/uplink.sock \
      http://uplink/health
 ```
 
-Errors always come back as `{"error": "<code>", "detail": "<text>"}`.
+Errors always come back as `{"error": "<code>", "detail": "<text>"}`. Anything
+unexpected is `500 internal_error`, with the traceback in the journal.
 
 ## Routes
 
@@ -271,7 +272,9 @@ exits with an error, so Uplink is not left stopped.
 ## Config
 
 `~/.config/uplink/config.toml`, or the file named in `UPLINK_CONFIG`. Every key
-is optional; unknown keys stop the service from starting.
+is optional; unknown keys stop the service from starting. Without the default
+file Uplink runs on the defaults, but a file named in `UPLINK_CONFIG` that does
+not exist stops it from starting.
 
 ```toml
 projects_dir = "~/Blackwall"
