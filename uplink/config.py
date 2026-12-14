@@ -90,7 +90,10 @@ def _coerce(key: str, value):
 
 def load_config(path: Path | None = None) -> Config:
     if path is None:
-        path = Path(os.environ.get(CONFIG_ENV) or default_config_path())
+        named = os.environ.get(CONFIG_ENV)
+        if named and not Path(named).exists():
+            raise ConfigError(f"{CONFIG_ENV} names {named}, which does not exist")
+        path = Path(named or default_config_path())
     if not path.exists():
         return Config()
     with path.open("rb") as f:

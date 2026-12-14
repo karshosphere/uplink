@@ -15,6 +15,17 @@ def test_missing_file_gives_defaults(tmp_path):
     assert load_config(tmp_path / "nope.toml") == Config()
 
 
+def test_missing_default_file_gives_defaults(monkeypatch):
+    monkeypatch.delenv("UPLINK_CONFIG", raising=False)
+    assert load_config() == Config()
+
+
+def test_missing_file_named_in_the_environment_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("UPLINK_CONFIG", str(tmp_path / "nope.toml"))
+    with pytest.raises(ConfigError, match="nope.toml"):
+        load_config()
+
+
 def test_defaults_live_under_home():
     config = Config()
     assert config.projects_dir == Path.home() / "Blackwall"
