@@ -223,6 +223,7 @@ class Creation:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                errors="replace",
                 timeout=self.config.command_timeout_seconds,
             )
         except subprocess.TimeoutExpired as e:
@@ -239,6 +240,7 @@ class Creation:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=GH_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired:
@@ -291,6 +293,7 @@ class Creation:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=GH_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired:

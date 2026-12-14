@@ -216,6 +216,7 @@ class Projects:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=self.config.command_timeout_seconds,
             )
         except subprocess.TimeoutExpired as e:
@@ -269,6 +270,7 @@ class Projects:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=SYSTEMD_TIMEOUT_SECONDS,
             ).returncode
         except subprocess.TimeoutExpired:
@@ -281,6 +283,7 @@ class Projects:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=SYSTEMD_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired:
@@ -317,6 +320,7 @@ class Projects:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=SYSTEMD_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired:
