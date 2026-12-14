@@ -15,6 +15,7 @@ dependencies = [
     "docker>=7",
     "fastapi>=0.115",
     "psutil>=6",
+    "requests>=2.26",
     "uvicorn>=0.30",
 ]
 

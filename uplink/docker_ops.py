@@ -8,6 +8,7 @@ from typing import Protocol
 
 import docker
 from docker.errors import APIError, DockerException, NotFound
+from requests import RequestException
 
 from uplink.config import Config
 from uplink.errors import UplinkError
@@ -75,7 +76,8 @@ class Containers:
             ) from None
         except APIError as e:
             raise UplinkError(502, "docker_error", e.explanation or str(e)) from None
-        except DockerException as e:
+        # docker-py lets a lost connection to the daemon through as a requests error
+        except (DockerException, RequestException) as e:
             raise UplinkError(503, "docker_unavailable", str(e)) from None
 
     def _summary(self, entry: dict) -> dict:

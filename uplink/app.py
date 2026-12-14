@@ -38,6 +38,11 @@ def add_error_handlers(app: FastAPI) -> None:
     async def validation_error(request: Request, exc: RequestValidationError):
         return error_response(422, "invalid_request", str(exc.errors()))
 
+    # still re-raised after responding, so the traceback reaches the journal
+    @app.exception_handler(Exception)
+    async def internal_error(request: Request, exc: Exception):
+        return error_response(500, "internal_error", "Uplink hit an unexpected error")
+
 
 def create_app(config: Config, token: str) -> FastAPI:
     app = FastAPI(title="uplink", docs_url=None, redoc_url=None, openapi_url=None)

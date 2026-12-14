@@ -438,6 +438,7 @@ dependencies = [
     { name = "docker" },
     { name = "fastapi" },
     { name = "psutil" },
+    { name = "requests" },
     { name = "uvicorn" },
 ]
 
@@ -453,6 +454,7 @@ requires-dist = [
     { name = "docker", specifier = ">=7" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "psutil", specifier = ">=6" },
+    { name = "requests", specifier = ">=2.26" },
     { name = "uvicorn", specifier = ">=0.30" },
 ]
 
