@@ -2,11 +2,15 @@ import json
 from dataclasses import replace
 
 import pytest
+import requests
 from docker.errors import APIError, DockerException
+from fastapi.testclient import TestClient
 
 from tests.devenv import make_env, make_project
 from tests.fake_docker import FakeDocker
+from uplink import docker_ops
 from uplink.docker_ops import Containers
+from uplink.projects import Projects
 
 
 @pytest.fixture
@@ -237,6 +241,36 @@ def test_docker_unavailable(client, auth, app, config):
     response = client.get("/containers", headers=auth)
     assert response.status_code == 503
     assert response.json()["error"] == "docker_unavailable"
+
+
+@pytest.mark.parametrize("error", [requests.ConnectionError, requests.ReadTimeout])
+def test_docker_lost_after_connecting(
+    client, auth, app, config, fake, monkeypatch, error
+):
+    def lost(all=False):
+        raise error("daemon went away")
+
+    app.state.projects = Projects(config, app.state.containers)
+    assert client.get("/containers", headers=auth).status_code == 200
+    monkeypatch.setattr(fake, "containers", lost)
+    for path in ["/containers", "/projects"]:
+        response = client.get(path, headers=auth)
+        assert response.status_code == 503
+        assert response.json()["error"] == "docker_unavailable"
+
+
+def test_unexpected_errors_keep_the_error_shape(app, auth, fake, monkeypatch):
+    def broken(self):
+        raise RuntimeError("a bug in uplink")
+
+    monkeypatch.setattr(docker_ops.Containers, "list", broken)
+    client = TestClient(app, raise_server_exceptions=False)
+    response = client.get("/containers", headers=auth)
+    assert response.status_code == 500
+    assert response.json() == {
+        "error": "internal_error",
+        "detail": "Uplink hit an unexpected error",
+    }
 
 
 def test_audits_actions(client, auth, fake, config):

@@ -270,6 +270,7 @@ with `null` for a project that plays no character.
 | 422 | `invalid_request` | the request body is malformed or has unknown fields | fix the body |
 | 500 | `trust_failed` | Claude Code's state could not be read or written; it was left as it was | report it |
 | 500 | `setup_failed` | `up` could not make the folders the container mounts | report it; nothing was started |
+| 500 | `internal_error` | something went wrong inside Uplink itself | report it, with what you asked for |
 | 502 | `docker_error` | Docker refused the action | read `detail`; retrying the same action rarely helps |
 | 503 | `docker_unavailable` | Uplink cannot reach Docker, or the host has no `docker` command | wait and try once more; report it if it persists |
 | 503 | `gh_unavailable` | the host's `gh` cannot be found, which `upstream` needs | use `fork` or `repo`, or report it |

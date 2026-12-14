@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from dataclasses import replace
 from types import SimpleNamespace
@@ -14,6 +16,9 @@ from uplink.projects import slugify
 
 TEMPLATE_SOUL = "# SOUL.md\n\nwritten by the template\n"
 SOUL = "# SOUL.md — Bartmoss\n\nA netrunner.\n"
+
+# taken before the fixtures replace subprocess.run with a fake
+real_run = subprocess.run
 
 
 class Inline:
@@ -514,6 +519,23 @@ def test_a_failed_environment_commit_leaves_the_job_failed(
     assert "no identity" in job["output"]
 
 
+def test_a_step_with_output_that_is_not_utf8_still_succeeds(
+    client, auth, made, monkeypatch, runs
+):
+    run = creation_module.subprocess.run
+
+    def latin1_commit(command, **kwargs):
+        if command[:2] == ["git", "commit"]:
+            script = "import sys; sys.stdout.buffer.write(b'caf\\xe9\\n')"
+            return real_run([sys.executable, "-c", script], **kwargs)
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(creation_module.subprocess, "run", latin1_commit)
+    job = create(client, auth).json()
+    assert job["state"] == "done"
+    assert "caf\ufffd" in job["output"]
+
+
 def claude_state():
     return devenv.claude_dir() / ".claude.json"
 
@@ -549,6 +571,17 @@ def test_trusts_even_when_the_soul_is_unchanged(client, auth, made, runs, config
     (config.soul_dir / "Bartmoss_soul.md").write_text(TEMPLATE_SOUL)
     assert create(client, auth).json()["state"] == "done"
     assert str(config.projects_dir / "Bartmoss") in claude_state().read_text()
+
+
+def test_trusts_the_resolved_folder_under_a_linked_projects_dir(
+    client, auth, made, runs, config, tmp_path
+):
+    linked = tmp_path / "linked"
+    linked.symlink_to(config.projects_dir)
+    made.config = replace(config, projects_dir=linked)
+    assert create(client, auth).json()["state"] == "done"
+    projects = json.loads(claude_state().read_text())["projects"]
+    assert list(projects) == [str(config.projects_dir.resolve() / "Bartmoss")]
 
 
 @pytest.mark.parametrize("body", ["{not json", "[]", '{"projects": []}'])

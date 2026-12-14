@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,9 @@ from uplink import projects as projects_module
 from uplink.docker_ops import Containers
 from uplink.errors import UplinkError
 from uplink.projects import Projects
+
+# taken before the fixtures replace subprocess.run with a fake
+real_run = subprocess.run
 
 
 @pytest.fixture
@@ -173,6 +177,17 @@ def test_up_reports_folders_it_cannot_make(client, auth, fake, runs, home):
     assert response.status_code == 500
     assert response.json()["error"] == "setup_failed"
     assert runs == []
+
+
+def test_up_keeps_output_that_is_not_utf8(client, auth, fake, runs, monkeypatch):
+    def latin1(command, **kwargs):
+        script = "import sys; sys.stdout.buffer.write(b'caf\\xe9\\n')"
+        return real_run([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(projects_module.subprocess, "run", latin1)
+    response = client.post("/projects/blog/up", headers=auth)
+    assert response.status_code == 200
+    assert response.json()["stdout"] == "caf\ufffd\n"
 
 
 @pytest.mark.parametrize("action", ["up", "down"])

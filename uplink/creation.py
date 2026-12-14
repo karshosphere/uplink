@@ -223,6 +223,7 @@ class Creation:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                errors="replace",
                 timeout=self.config.command_timeout_seconds,
             )
         except subprocess.TimeoutExpired as e:
@@ -239,6 +240,7 @@ class Creation:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=GH_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired:
@@ -291,6 +293,7 @@ class Creation:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=GH_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired:
@@ -403,7 +406,7 @@ class Creation:
         if not self._place_env(job, request):
             return False
         project = self.config.projects_dir / request.name
-        return self._soul(job, request, project) and self._trust(job, project)
+        return self._soul(job, request, project) and self._trust(job, request.name)
 
     def _soul(self, job: Job, request: Request, project: Path) -> bool:
         job.step = "soul"
@@ -434,9 +437,11 @@ class Creation:
             project,
         )
 
-    def _trust(self, job: Job, project: Path) -> bool:
+    def _trust(self, job: Job, name: str) -> bool:
         # only here, never on start or restart: creating the project is the deliberate act
         job.step = "trust"
+        # resolved as Projects.resolve does, so the entry names the folder remote control runs in
+        project = self.config.projects_dir.resolve() / name
         try:
             trust_folder(devenv.claude_dir(), project)
         except (OSError, TrustError) as e:
