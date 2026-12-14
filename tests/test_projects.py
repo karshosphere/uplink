@@ -1,5 +1,6 @@
 import json
 import subprocess
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -575,6 +576,32 @@ def test_refuses_folder_without_env(client, auth, fake, runs, root):
         client.post("/projects/bare/up", headers=auth).json()["error"]
         == "project_not_found"
     )
+
+
+def protect(app, config, fake, container):
+    protected = replace(config, protected=("judy", container))
+    app.state.projects = Projects(protected, Containers(lambda: fake, protected))
+
+
+@pytest.mark.parametrize("container", ["blog", "blog-db"])
+@pytest.mark.parametrize("action", ["up", "down", "restart", "ensure-running"])
+def test_refuses_projects_whose_container_is_protected(
+    client, auth, fake, runs, app, config, container, action
+):
+    protect(app, config, fake, container)
+    response = client.post(f"/projects/blog/{action}", headers=auth)
+    assert response.status_code == 403
+    assert response.json()["error"] == "protected"
+    assert runs == []
+
+
+def test_lists_projects_whose_container_is_protected(client, auth, fake, app, config):
+    protect(app, config, fake, "blog-db")
+    listed = {
+        p["name"]: p for p in client.get("/projects", headers=auth).json()["projects"]
+    }
+    assert listed["blog"]["protected"] is True
+    assert listed["shop"]["protected"] is False
 
 
 def test_protection_ignores_case(client, auth, fake, runs, config, root):

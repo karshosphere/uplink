@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import threading
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -67,6 +67,19 @@ def is_protected_project(name: str, config: Config) -> bool:
     return slugify(name) in {slugify(p) for p in config.protected_projects}
 
 
+def project_container(name: str, config: Config) -> str:
+    env_dir = config.envs_dir.resolve() / slugify(name)
+    return env_value(env_dir, "PROJECT_SLUG") or slugify(name)
+
+
+def is_protected(name: str, owned: Iterable[str], config: Config) -> bool:
+    # protecting any of its containers protects the whole project, whichever route reaches it
+    containers = {project_container(name, config), *owned}
+    return is_protected_project(name, config) or any(
+        c in config.protected for c in containers
+    )
+
+
 def _tail(text: str) -> str:
     return text[-OUTPUT_LIMIT:]
 
@@ -105,9 +118,12 @@ class Projects:
 
     def _actionable(self, name: str) -> Path:
         path = self.resolve(name)
-        if is_protected_project(name, self.config):
+        if is_protected(name, self._owned(name), self.config):
             raise UplinkError(403, "protected", f"{name} is protected")
         return path
+
+    def _owned(self, name: str) -> list[str]:
+        return [c["name"] for c in self.containers.list() if c["project"] == name]
 
     def _names(self) -> list[str]:
         root = self.config.projects_dir
@@ -137,7 +153,9 @@ class Projects:
             {
                 "name": name,
                 "path": str(self.resolve(name)),
-                "protected": is_protected_project(name, self.config),
+                "protected": is_protected(
+                    name, [c["name"] for c in by_project.get(name, [])], self.config
+                ),
                 "containers": by_project.get(name, []),
             }
             for name in self._names()
@@ -147,7 +165,7 @@ class Projects:
         return self.config.envs_dir.resolve() / slugify(name)
 
     def _container(self, name: str) -> str:
-        return env_value(self._env_dir(name), "PROJECT_SLUG") or slugify(name)
+        return project_container(name, self.config)
 
     def _compose(self, name: str, path: Path, docker: str, action: str) -> dict:
         if action == "up":

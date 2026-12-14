@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
@@ -10,7 +11,7 @@ from docker.errors import APIError, DockerException, NotFound
 
 from uplink.config import Config
 from uplink.errors import UplinkError
-from uplink.projects import is_protected_project, project_for_env
+from uplink.projects import is_protected, project_for_env
 
 WORKING_DIR_LABEL = "com.docker.compose.project.working_dir"
 CONTAINER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -46,10 +47,12 @@ class Containers:
         self._api: DockerAPI | None = None
         self.config = config
 
-    def _refusal(self, name: str, project: str | None) -> UplinkError | None:
+    def _refusal(
+        self, name: str, project: str | None, owned: list[str]
+    ) -> UplinkError | None:
         if name in self.config.protected:
             return UplinkError(403, "protected", f"{name} is protected")
-        if project is not None and is_protected_project(project, self.config):
+        if project is not None and is_protected(project, owned, self.config):
             return UplinkError(
                 403, "protected", f"{name} belongs to the protected project {project}"
             )
@@ -84,25 +87,41 @@ class Containers:
             "state": entry.get("State"),
             "status": entry.get("Status"),
             "project": project,
-            "controllable": self._refusal(name, project) is None,
         }
 
-    def list(self) -> list[dict]:
+    def _summaries(self) -> list[dict]:
         entries = self._call(lambda api: api.containers(all=True))
-        return sorted((self._summary(e) for e in entries), key=lambda c: c["name"])
+        return [self._summary(e) for e in entries]
+
+    def _owned(self, project: str | None) -> list[str]:
+        if project is None:
+            return []
+        return [c["name"] for c in self._summaries() if c["project"] == project]
+
+    def list(self) -> list[dict]:
+        summaries = self._summaries()
+        owned = defaultdict(list)
+        for c in summaries:
+            owned[c["project"]].append(c["name"])
+        for c in summaries:
+            refusal = self._refusal(c["name"], c["project"], owned[c["project"]])
+            c["controllable"] = refusal is None
+        return sorted(summaries, key=lambda c: c["name"])
 
     def _inspect(self, name: str) -> dict:
         if not CONTAINER_NAME.fullmatch(name):
             raise UplinkError(400, "invalid_name", f"not a container name: {name!r}")
         return self._call(lambda api: api.inspect_container(name))
 
-    def get(self, name: str) -> dict:
+    def _details(self, name: str) -> tuple[dict, UplinkError | None]:
         attrs = self._inspect(name)
         state = attrs.get("State") or {}
         config = attrs.get("Config") or {}
         real_name = attrs["Name"].lstrip("/")
         project = owning_project(config.get("Labels"), self.config)
-        return {
+        # the check uses the inspected name, so an ID or prefix cannot slip past the protected list
+        refusal = self._refusal(real_name, project, self._owned(project))
+        details = {
             "name": real_name,
             "id": attrs["Id"][:12],
             "image": config.get("Image"),
@@ -113,13 +132,15 @@ class Containers:
             "exit_code": state.get("ExitCode"),
             "restart_count": attrs.get("RestartCount"),
             "project": project,
-            "controllable": self._refusal(real_name, project) is None,
+            "controllable": refusal is None,
         }
+        return details, refusal
+
+    def get(self, name: str) -> dict:
+        return self._details(name)[0]
 
     def _controllable(self, name: str) -> dict:
-        details = self.get(name)
-        # The check uses the inspected name, so an ID or prefix cannot slip past the protected list.
-        refusal = self._refusal(details["name"], details["project"])
+        details, refusal = self._details(name)
         if refusal:
             raise refusal
         return details
