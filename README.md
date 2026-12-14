@@ -103,7 +103,8 @@ it ran from (`com.docker.compose.project.working_dir`), and that must be the
 project's folder in `envs_dir`. Anything else gets `403 not_a_project`.
 Containers named in `protected` (by default `judy`), and every container
 belonging to a project in `protected_projects` (by default `Judy`, matched in any letter case),
-get `403 protected`, so Judy cannot stop itself. Both checks use the name Docker reports, so
+get `403 protected`, so Judy cannot stop itself. So does every container of a project
+with a container in `protected`, as that project is protected too (see below). Both checks use the name Docker reports, so
 addressing a container by ID does not get round them.
 
 ### Projects
@@ -125,8 +126,11 @@ directly inside `projects_dir` (not a symlink). Its compose file must be at
 `envs_dir/<slug>/compose.yaml`, where the slug is the folder name in lower case,
 as devenv names it, and the `.env` beside it must give that folder as
 `PROJECT_ROOT`. Anything else is refused before Docker is touched.
-Projects in `protected_projects` are listed, marked `"protected": true`, but
-`up`, `down`, `restart` and `ensure-running` on them get `403 protected`.
+Projects in `protected_projects`, and projects any of whose containers are in
+`protected`, are listed, marked `"protected": true`, but `up`, `down`, `restart`
+and `ensure-running` on them get `403 protected`. Protecting a container
+therefore holds whether it is reached through `/containers` or through its
+project.
 
 Uplink does what agent-base's `devenv.sh` would, without needing it on the host. `up`,
 `down` and `restart` run `docker compose up -d`, `stop` and `restart` against the
