@@ -116,6 +116,7 @@ addressing a container by ID does not get round them.
 | POST   | `/projects/{name}/down` | stop the project's container, without removing it   |
 | POST   | `/projects/{name}/restart` | restart the container, then start Claude remote control in it |
 | POST   | `/projects/{name}/ensure-running` | start the container only if it is not running, then remote control unless it already runs |
+| POST   | `/projects/{name}/trust` | mark the project's folder as trusted in Claude Code |
 | POST   | `/projects`           | create a project from agent-base, as a job; answers `202` |
 | GET    | `/jobs/{id}`          | a creation job's state, step and output              |
 | GET    | `/characters`         | each project and the character it plays              |
@@ -200,8 +201,20 @@ container. The compose file moves to `envs_dir` before anything starts, out of t
 project's reach, as for any project devenv makes. Creations run one at a time, and
 jobs are kept in memory, so a restart of Uplink forgets them.
 
-The trust prompt is a real safeguard, so only creation answers it; `up`,
-`restart` and `ensure-running` never trust a folder. The trust step changes only
+The trust prompt is a real safeguard, so only creation and
+`POST /projects/{name}/trust` answer it; `up`, `restart` and `ensure-running`
+never trust a folder. The trust route is for projects made before creation
+trusted them, or whose entry was lost. It is refused for protected projects,
+waits its turn behind other actions on the project, is recorded in the audit
+log, and answers `"changed": false` without writing anything when the folder is
+already trusted. A file it cannot read or write gives `500 trust_failed` and is
+left as it was. `restart` and `ensure-running` read the file before starting
+remote control, and when the folder is not trusted they start nothing and
+answer `"status": "untrusted"` in `remote`, since the session would only wait on
+the prompt; a file they cannot read gives `"status": "failed"` instead. `restart`
+stops the old session first, so restarting an untrusted project leaves it with
+none. `GET /projects` reports `trusted` for each project, or `null` when the file
+cannot be read. The trust step changes only
 the new project's `hasTrustDialogAccepted`, keeps every other key, saves the
 previous file as `.claude.json.uplink-backup` and creates the file when it is
 missing. It writes through a temporary file and a rename, and tries once more if

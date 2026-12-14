@@ -1,6 +1,7 @@
 import json
 import subprocess
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -38,6 +39,24 @@ def fake(app, config, root):
     app.state.containers = Containers(lambda: fake, config)
     app.state.projects = Projects(config, app.state.containers)
     return fake
+
+
+def claude_state(projects: dict) -> Path:
+    state = devenv.claude_dir() / ".claude.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps({"projects": projects}))
+    return state
+
+
+@pytest.fixture
+def trusted(root):
+    """Every project trusted, as creation leaves it."""
+    return claude_state(
+        {
+            str((root / name).resolve()): {"hasTrustDialogAccepted": True}
+            for name in ("blog", "shop", "Judy")
+        }
+    )
 
 
 @pytest.fixture
@@ -265,7 +284,7 @@ def remote_control(path, container, name):
 
 
 def test_restart_restarts_then_starts_remote_control(
-    client, auth, fake, runs, root, config
+    client, auth, fake, runs, root, config, trusted
 ):
     response = client.post("/projects/blog/restart", headers=auth)
     assert response.status_code == 200
@@ -283,7 +302,7 @@ def test_restart_restarts_then_starts_remote_control(
 
 
 def test_remote_control_goes_by_the_character_in_the_named_container(
-    client, auth, fake, runs, root, config
+    client, auth, fake, runs, root, config, trusted
 ):
     env = config.envs_dir / "blog" / ".env"
     env.write_text(
@@ -311,7 +330,7 @@ def test_restart_skips_remote_control_when_restart_fails(
 
 
 def test_restart_treats_an_unloaded_unit_as_stopped(
-    client, auth, fake, monkeypatch, runs
+    client, auth, fake, monkeypatch, runs, trusted
 ):
     def run(command, **kwargs):
         runs.append({"command": command, **kwargs})
@@ -361,7 +380,9 @@ def test_restart_reports_a_stop_that_hangs(client, auth, fake, monkeypatch, runs
     assert not any("systemd-run" in c[0] for c in commands(runs))
 
 
-def test_ensure_running_starts_a_stopped_project(client, auth, fake, runs, config):
+def test_ensure_running_starts_a_stopped_project(
+    client, auth, fake, runs, config, trusted
+):
     body = client.post("/projects/shop/ensure-running", headers=auth).json()
     assert body["started"] is True
     assert body["up"]["command"] == compose(config, "shop", "up", "-d")
@@ -374,7 +395,7 @@ def test_ensure_running_starts_a_stopped_project(client, auth, fake, runs, confi
     ]
 
 
-def test_ensure_running_leaves_a_running_project_up(client, auth, fake, runs):
+def test_ensure_running_leaves_a_running_project_up(client, auth, fake, runs, trusted):
     body = client.post("/projects/blog/ensure-running", headers=auth).json()
     assert body["started"] is False
     assert body["up"] is None
@@ -406,7 +427,7 @@ def test_ensure_running_stops_when_up_fails(
 
 
 def test_remote_control_that_fails_to_start_is_reported(
-    client, auth, fake, monkeypatch, runs
+    client, auth, fake, monkeypatch, runs, trusted
 ):
     def run(command, **kwargs):
         runs.append({"command": command, **kwargs})
@@ -423,7 +444,9 @@ def test_remote_control_that_fails_to_start_is_reported(
     }
 
 
-def test_remote_control_that_hangs_is_reported(client, auth, fake, monkeypatch, runs):
+def test_remote_control_that_hangs_is_reported(
+    client, auth, fake, monkeypatch, runs, trusted
+):
     def run(command, **kwargs):
         runs.append({"command": command, **kwargs})
         if command[0].startswith("/usr/local/bin/systemd") or command[0].endswith(
@@ -443,12 +466,123 @@ def test_remote_control_that_hangs_is_reported(client, auth, fake, monkeypatch, 
 
 @pytest.mark.parametrize("action", ["restart", "ensure-running"])
 def test_new_actions_never_trust_folders(client, auth, fake, runs, config, action):
-    state = devenv.claude_dir() / ".claude.json"
-    state.parent.mkdir(parents=True)
-    state.write_text('{"projects": {}}')
+    state = claude_state({})
     client.post(f"/projects/shop/{action}", headers=auth)
     assert state.read_text() == '{"projects": {}}'
     assert list(state.parent.iterdir()) == [state]
+
+
+@pytest.mark.parametrize("action", ["restart", "ensure-running"])
+def test_new_actions_start_no_session_in_an_untrusted_folder(
+    client, auth, fake, runs, root, action
+):
+    claude_state({str((root / "shop").resolve()): {"hasTrustDialogAccepted": False}})
+    response = client.post(f"/projects/shop/{action}", headers=auth)
+    assert response.status_code == 200
+    path = (root / "shop").resolve()
+    assert response.json()["remote"] == {
+        "unit": "uplink-remote-shop",
+        "status": "untrusted",
+        "detail": f"{path} is not trusted; POST /projects/shop/trust first",
+    }
+    assert not any("systemd-run" in c[0] for c in commands(runs))
+
+
+def test_new_actions_fail_when_trust_cannot_be_read(client, auth, fake, runs, trusted):
+    trusted.write_text("not json")
+    response = client.post("/projects/shop/ensure-running", headers=auth)
+    remote = response.json()["remote"]
+    assert remote["status"] == "failed"
+    assert "not valid JSON" in remote["detail"]
+    assert not any("systemd-run" in c[0] for c in commands(runs))
+    assert trusted.read_text() == "not json"
+
+
+def test_trust_trusts_an_existing_project(client, auth, fake, runs, root):
+    state = claude_state({"/elsewhere": {"allowedTools": ["Bash"]}})
+    response = client.post("/projects/shop/trust", headers=auth)
+    assert response.status_code == 200
+    path = str((root / "shop").resolve())
+    assert response.json() == {
+        "project": "shop",
+        "path": path,
+        "trusted": True,
+        "changed": True,
+    }
+    assert json.loads(state.read_text())["projects"] == {
+        "/elsewhere": {"allowedTools": ["Bash"]},
+        path: {"hasTrustDialogAccepted": True},
+    }
+    assert runs == []
+
+
+def test_trust_leaves_a_trusted_project_alone(client, auth, fake, runs, trusted):
+    before = trusted.read_text()
+    response = client.post("/projects/shop/trust", headers=auth)
+    assert response.json()["changed"] is False
+    assert trusted.read_text() == before
+    assert list(trusted.parent.iterdir()) == [trusted]
+
+
+@pytest.mark.parametrize(
+    ("name", "status", "error"),
+    [
+        ("Judy", 403, "protected"),
+        ("ghost", 404, "project_not_found"),
+        ("link", 403, "outside_projects"),
+    ],
+)
+def test_trust_refuses_before_reading_the_state(
+    client, auth, fake, runs, root, monkeypatch, name, status, error
+):
+    (root / "link").symlink_to(root / "blog")
+
+    def unread(claude_dir):
+        raise AssertionError("read the state")
+
+    monkeypatch.setattr(projects_module, "trusted_folders", unread)
+    response = client.post(f"/projects/{name}/trust", headers=auth)
+    assert response.status_code == status
+    assert response.json()["error"] == error
+
+
+def test_trust_reports_an_unusable_state(client, auth, fake, runs, trusted):
+    trusted.write_text("not json")
+    response = client.post("/projects/shop/trust", headers=auth)
+    assert response.status_code == 500
+    assert response.json()["error"] == "trust_failed"
+    assert "not valid JSON" in response.json()["detail"]
+    assert trusted.read_text() == "not json"
+
+
+def test_trust_waits_its_turn(client, auth, fake, runs, app):
+    with app.state.projects._busy("shop"):
+        response = client.post("/projects/shop/trust", headers=auth)
+    assert response.status_code == 409
+
+
+def test_trust_is_audited(client, auth, fake, runs, config):
+    claude_state({})
+    client.post("/projects/shop/trust", headers=auth)
+    record = json.loads(config.audit_log.read_text().splitlines()[-1])
+    assert record["action"] == "trust"
+    assert record["project"] == "shop"
+    assert record["changed"] is True
+
+
+def test_lists_whether_projects_are_trusted(client, auth, fake, root):
+    claude_state({str((root / "blog").resolve()): {"hasTrustDialogAccepted": True}})
+    listed = {
+        p["name"]: p for p in client.get("/projects", headers=auth).json()["projects"]
+    }
+    assert listed["blog"]["trusted"] is True
+    assert listed["shop"]["trusted"] is False
+
+
+def test_lists_unknown_trust_when_the_state_cannot_be_read(client, auth, fake, trusted):
+    trusted.write_text("not json")
+    listed = client.get("/projects", headers=auth).json()["projects"]
+    assert {p["trusted"] for p in listed} == {None}
 
 
 @pytest.mark.parametrize("action", ["restart", "ensure-running"])
@@ -485,7 +619,7 @@ def test_new_actions_wait_their_turn(client, auth, fake, runs, app, action):
     assert runs == []
 
 
-def test_new_actions_are_audited(client, auth, fake, runs, config):
+def test_new_actions_are_audited(client, auth, fake, runs, config, trusted):
     client.post("/projects/blog/restart", headers=auth)
     client.post("/projects/shop/ensure-running", headers=auth)
     restart, ensure = [
