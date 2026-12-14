@@ -83,7 +83,8 @@ whose `controllable` is `true`. That means:
 
 - it belongs to a project folder in `~/Blackwall`, and
 - it is not protected. The `judy` container, and every container in the `Judy`
-  project, are protected so that Judy cannot stop itself.
+  project, are protected so that Judy cannot stop itself. Every container in a
+  project with a protected container is protected too, as the project is.
 
 Check `controllable` before acting. Addressing a container by its ID instead of
 its name does not get round either rule; Uplink checks the real name.
@@ -130,8 +131,10 @@ The response tells you how it went:
   `exit_code` is `null`.
 - `stdout` and `stderr` hold the last 64 KiB of output each.
 - Only one action runs per project at a time. A second one gets `409 busy`.
-- Project names must match `^[A-Za-z0-9][A-Za-z0-9._-]*$`. Protected projects
-  are listed with `"protected": true`, and every action on them is refused.
+- Project names must match `^[A-Za-z0-9][A-Za-z0-9._-]*$`. A project is
+  protected when its own name is, or when any of its containers is. Protected
+  projects are listed with `"protected": true`, and every action on them is
+  refused.
 
 ### Restarting a project, or making sure it runs
 

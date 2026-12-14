@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 from docker.errors import APIError, DockerException
@@ -106,6 +107,36 @@ def test_refuses_containers_of_protected_projects(client, auth, fake):
     assert response.status_code == 403
     assert response.json()["error"] == "protected"
     assert fake.calls == []
+
+
+@pytest.fixture
+def blog_db_protected(app, config, fake):
+    fake.add("blog-db", "running", str(config.envs_dir / "blog"))
+    protected = replace(config, protected=("judy", "blog-db"))
+    app.state.containers = Containers(lambda: fake, protected)
+
+
+def test_refuses_every_container_of_a_project_with_a_protected_one(
+    client, auth, fake, blog_db_protected
+):
+    response = client.post("/containers/blog-dev/start", headers=auth)
+    assert response.status_code == 403
+    assert response.json()["error"] == "protected"
+    assert "protected project blog" in response.json()["detail"]
+    assert fake.calls == []
+
+
+def test_lists_containers_of_a_project_with_a_protected_one(
+    client, auth, fake, blog_db_protected
+):
+    listed = {
+        c["name"]: c
+        for c in client.get("/containers", headers=auth).json()["containers"]
+    }
+    assert listed["blog-dev"]["controllable"] is False
+    assert listed["shop-dev"]["controllable"] is True
+    detail = client.get("/containers/blog-dev", headers=auth).json()
+    assert detail["controllable"] is False
 
 
 def test_refuses_protected_by_id(client, auth, fake):
