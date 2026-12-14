@@ -14,6 +14,7 @@ from uplink import devenv
 from uplink.config import Config
 from uplink.devenv import COMPOSE_FILE
 from uplink.errors import UplinkError
+from uplink.trust import TrustError, trust_folder, trusted_folders
 
 if TYPE_CHECKING:
     from uplink.docker_ops import Containers
@@ -138,7 +139,14 @@ class Projects:
             found.append(entry.name)
         return found
 
+    def _trusted(self) -> set[str] | None:
+        try:
+            return trusted_folders(devenv.claude_dir())
+        except OSError, TrustError:
+            return None
+
     def list(self) -> list[dict]:
+        trusted = self._trusted()
         by_project = defaultdict(list)
         for container in self.containers.list():
             if container["project"]:
@@ -152,13 +160,16 @@ class Projects:
         return [
             {
                 "name": name,
-                "path": str(self.resolve(name)),
+                "path": str(path),
                 "protected": is_protected(
                     name, [c["name"] for c in by_project.get(name, [])], self.config
                 ),
+                # null when Claude Code's state cannot be read, rather than a misleading false
+                "trusted": None if trusted is None else str(path) in trusted,
                 "containers": by_project.get(name, []),
             }
             for name in self._names()
+            for path in [self.resolve(name)]
         ]
 
     def _env_dir(self, name: str) -> Path:
@@ -229,6 +240,28 @@ class Projects:
         with self._busy(name):
             return self._compose(name, path, docker, action)
 
+    def trust(self, name: str) -> dict:
+        path = self._actionable(name)
+        with self._busy(name):
+            try:
+                changed = str(path) not in trusted_folders(devenv.claude_dir())
+                if changed:
+                    trust_folder(devenv.claude_dir(), path)
+            except (OSError, TrustError) as e:
+                raise UplinkError(500, "trust_failed", str(e)) from None
+        return {"project": name, "path": str(path), "trusted": True, "changed": changed}
+
+    def _trust_refusal(self, unit: str, name: str, path: Path) -> dict | None:
+        # a session in an untrusted folder only waits on the trust prompt, so none is started
+        try:
+            if str(path) in trusted_folders(devenv.claude_dir()):
+                return None
+        except (OSError, TrustError) as e:
+            detail = f"could not read Claude Code's trust: {e}"
+            return {"unit": unit, "status": "failed", "detail": detail}
+        detail = f"{path} is not trusted; POST /projects/{name}/trust first"
+        return {"unit": unit, "status": "untrusted", "detail": detail}
+
     def _systemctl(self, systemctl: str, *args: str) -> int:
         try:
             return subprocess.run(
@@ -263,6 +296,9 @@ class Projects:
     def _start_remote(
         self, unit: str, systemd_run: str, docker: str, name: str, path: Path
     ) -> dict:
+        refusal = self._trust_refusal(unit, name, path)
+        if refusal:
+            return refusal
         container = self._container(name)
         character = env_value(self._env_dir(name), "CHARACTER") or container
         # its own unit, so the session outlives a restart of uplink and logs to the journal

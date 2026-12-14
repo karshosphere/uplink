@@ -1,4 +1,4 @@
-"""Records Claude Code's folder trust for projects Uplink has just created."""
+"""Reads and records Claude Code's folder trust for the projects Uplink runs."""
 
 import json
 import os
@@ -38,6 +38,21 @@ def trust_folder(claude_dir: Path, folder: Path) -> None:
         _write(path, (json.dumps(state, indent=2) + "\n").encode())
         return
     raise TrustError(f"{path} kept changing while it was being updated")
+
+
+def trusted_folders(claude_dir: Path) -> set[str]:
+    """The folders whose trust prompt Claude Code has recorded as accepted."""
+    if claude_dir.is_symlink():
+        raise TrustError(f"{claude_dir} is a symlink")
+    path = claude_dir / STATE_FILE
+    projects = _parse(path, _read(path)).get("projects")
+    if not isinstance(projects, dict):
+        return set()
+    return {
+        folder
+        for folder, entry in projects.items()
+        if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True
+    }
 
 
 def _read(path: Path) -> bytes | None:

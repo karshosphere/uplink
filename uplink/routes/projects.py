@@ -50,6 +50,14 @@ def restart(request: Request, name: str):
     return result
 
 
+@router.post("/{name}/trust")
+def trust(request: Request, name: str):
+    audit.note(request, project=name, action="trust")
+    result = projects(request).trust(name)
+    audit.note(request, changed=result["changed"])
+    return result
+
+
 @router.post("/{name}/ensure-running")
 def ensure_running(request: Request, name: str):
     audit.note(request, project=name, action="ensure-running")

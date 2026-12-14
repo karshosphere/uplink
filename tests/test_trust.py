@@ -3,7 +3,7 @@ import json
 import pytest
 
 from uplink import trust
-from uplink.trust import TrustError, trust_folder
+from uplink.trust import TrustError, trust_folder, trusted_folders
 
 
 @pytest.fixture
@@ -91,3 +91,41 @@ def test_refuses_a_state_that_is_not_a_file(claude_dir, tmp_path):
 def test_leaves_no_staged_files_behind(claude_dir, tmp_path):
     trust_folder(claude_dir, tmp_path / "Bartmoss")
     assert [p.name for p in claude_dir.iterdir()] == [".claude.json"]
+
+
+def test_reads_only_accepted_folders(claude_dir):
+    (claude_dir / ".claude.json").write_text(
+        json.dumps(
+            {
+                "projects": {
+                    "/yes": {"hasTrustDialogAccepted": True},
+                    "/no": {"hasTrustDialogAccepted": False},
+                    "/truthy": {"hasTrustDialogAccepted": "yes"},
+                    "/odd": [],
+                }
+            }
+        )
+    )
+    assert trusted_folders(claude_dir) == {"/yes"}
+
+
+def test_trusts_nothing_without_a_state(claude_dir, tmp_path):
+    assert trusted_folders(claude_dir) == set()
+    assert trusted_folders(tmp_path / "missing") == set()
+
+
+def test_reading_refuses_a_symlinked_claude_dir(claude_dir, tmp_path):
+    link = tmp_path / "link"
+    link.symlink_to(claude_dir)
+    with pytest.raises(TrustError, match="symlink"):
+        trusted_folders(link)
+
+
+def test_reading_never_follows_a_symlinked_state(claude_dir, tmp_path):
+    target = tmp_path / "elsewhere.json"
+    target.write_text(
+        json.dumps({"projects": {"/x": {"hasTrustDialogAccepted": True}}})
+    )
+    (claude_dir / ".claude.json").symlink_to(target)
+    with pytest.raises(TrustError):
+        trusted_folders(claude_dir)

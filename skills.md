@@ -96,11 +96,12 @@ compose file lives on the host, out of every container's reach.
 
 | Call | Does |
 | --- | --- |
-| `GET /projects` | lists projects: `name`, `path`, `protected`, and `containers` (each with `name`, `state`, `status`) |
+| `GET /projects` | lists projects: `name`, `path`, `protected`, `trusted` (`null` when Uplink cannot read Claude Code's state), and `containers` (each with `name`, `state`, `status`) |
 | `POST /projects/{name}/up` | starts the project's container, building its image if needed |
 | `POST /projects/{name}/down` | stops the project's container, without removing it |
 | `POST /projects/{name}/restart` | restarts the project's container, then starts Claude remote control in it |
 | `POST /projects/{name}/ensure-running` | brings the project up if it is not running, and starts remote control unless it already runs |
+| `POST /projects/{name}/trust` | marks the project's folder as trusted in Claude Code, so remote control can start in it |
 | `POST /projects` | creates a new project, as a job; see below |
 | `GET /jobs/{id}` | how a creation job is going |
 | `GET /characters` | each project and the character it plays |
@@ -164,12 +165,39 @@ back:
 
 - `started` says whether the container had to be brought up; `up` holds that run,
   or is `null` when it was already running.
-- `remote.status` is `started`, `already_running`, or `failed` with a `detail`.
-  On `restart`, `failed` can also mean the previous session would not stop, in
-  which case no new one is started.
+- `remote.status` is `started`, `already_running`, `untrusted` or `failed`, the
+  last two with a `detail`. On `restart`, `failed` can also mean the previous
+  session would not stop, in which case no new one is started.
+- `untrusted` means the project's folder is not trusted in Claude Code, so a
+  session would only wait on the trust prompt and none was started. The
+  container is still up. Check `trusted` in `GET /projects` before starting one.
+  `restart` stops the current session before it checks, so restarting an
+  untrusted project leaves it with no session until it is trusted.
+- `failed` with a `detail` about Claude Code's trust means Uplink could not read
+  its state file. Trusting will fail too; report it. `trusted` is then `null`
+  in `GET /projects`.
 - `remote` is `null` when the restart or the `up` failed; check `exit_code` first.
 - Use `ensure-running` when you only need a project to be available. `restart`
   ends whatever its agent was doing, so use it only when that is the point.
+
+### Trusting a project
+
+Projects Uplink creates are trusted as their last step. One made before that, or
+whose trust was lost, is listed with `"trusted": false`; trust it once, then use
+`ensure-running`:
+
+```sh
+uplink POST /projects/only-tmux.nvim/trust
+```
+
+```json
+{"project": "only-tmux.nvim", "path": "/home/kaerosol/Blackwall/only-tmux.nvim",
+ "trusted": true, "changed": true}
+```
+
+`changed` is `false` when it was already trusted, and nothing is written. Only
+this route and creation trust a folder; starting or restarting a project never
+does. Protected projects are refused, as for every other action.
 
 ### Creating a project
 
@@ -240,6 +268,7 @@ with `null` for a project that plays no character.
 | 409 | `already_exists` | a project, or a creation in progress, already has that name | pick another name |
 | 409 | `character_taken` | another project already plays that character | pick another character |
 | 422 | `invalid_request` | the request body is malformed or has unknown fields | fix the body |
+| 500 | `trust_failed` | Claude Code's state could not be read or written; it was left as it was | report it |
 | 500 | `setup_failed` | `up` could not make the folders the container mounts | report it; nothing was started |
 | 502 | `docker_error` | Docker refused the action | read `detail`; retrying the same action rarely helps |
 | 503 | `docker_unavailable` | Uplink cannot reach Docker, or the host has no `docker` command | wait and try once more; report it if it persists |
