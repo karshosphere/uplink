@@ -551,6 +551,17 @@ def test_trusts_even_when_the_soul_is_unchanged(client, auth, made, runs, config
     assert str(config.projects_dir / "Bartmoss") in claude_state().read_text()
 
 
+def test_trusts_the_resolved_folder_under_a_linked_projects_dir(
+    client, auth, made, runs, config, tmp_path
+):
+    linked = tmp_path / "linked"
+    linked.symlink_to(config.projects_dir)
+    made.config = replace(config, projects_dir=linked)
+    assert create(client, auth).json()["state"] == "done"
+    projects = json.loads(claude_state().read_text())["projects"]
+    assert list(projects) == [str(config.projects_dir.resolve() / "Bartmoss")]
+
+
 @pytest.mark.parametrize("body", ["{not json", "[]", '{"projects": []}'])
 def test_unusable_claude_state_fails_at_trust(client, auth, made, runs, config, body):
     devenv.claude_dir().mkdir(parents=True)
