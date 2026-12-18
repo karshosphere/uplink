@@ -32,7 +32,7 @@ RUN groupadd --gid 1000 user \
 USER user
 WORKDIR /home/user
 
-COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /uvx /usr/local/bin/
 ENV UV_LINK_MODE=copy
 
 # Reset frontend to interactive
